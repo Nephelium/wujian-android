@@ -1,0 +1,350 @@
+package com.jingjing.xinyu.data.ai
+
+import com.jingjing.xinyu.data.WujianRepository
+import com.jingjing.xinyu.data.local.AiActionLogEntity
+import com.jingjing.xinyu.domain.model.CalendarItem
+import com.jingjing.xinyu.domain.model.AgentMemory
+import com.jingjing.xinyu.domain.model.AgentMemoryCategory
+import com.jingjing.xinyu.domain.model.AgentMemorySource
+import com.jingjing.xinyu.domain.model.DailyState
+import com.jingjing.xinyu.domain.model.Entry
+import com.jingjing.xinyu.domain.model.EntryKind
+import com.jingjing.xinyu.domain.model.RichDocument
+import com.jingjing.xinyu.domain.model.StateSource
+import org.json.JSONObject
+import org.json.JSONArray
+import com.jingjing.xinyu.domain.chat.PRIMARY_AGENT_ID
+import java.time.format.DateTimeFormatter
+import java.time.LocalDateTime
+import java.time.LocalDate
+import java.util.UUID
+
+data class ToolExecution(
+    val logId: String?,
+    val success: Boolean,
+    val message: String,
+)
+
+class AiToolExecutor(private val repository: WujianRepository) {
+    suspend fun execute(call: ParsedToolCall, callerAgentId: String): ToolExecution = runCatching {
+        when (call.name) {
+            "save_agent_memory" -> saveAgentMemory(call, callerAgentId)
+            else -> {
+                require(callerAgentId == PRIMARY_AGENT_ID) { "只有秋叶可以修改日记、备忘、日程或每日状态" }
+                executePrimaryTool(call)
+            }
+        }
+    }.getOrElse { error ->
+        ToolExecution(logId = null, success = false, message = error.message ?: "工具执行失败")
+    }
+
+    private suspend fun executePrimaryTool(call: ParsedToolCall): ToolExecution =
+        when (call.name) {
+            "create_entry" -> createEntry(call)
+            "update_entry" -> updateEntry(call)
+            "create_calendar_event" -> createCalendarEvent(call)
+            "create_calendar_events" -> createCalendarEvents(call)
+            "save_daily_state" -> saveDailyState(call)
+            else -> error("不支持的工具：${call.name}")
+        }
+
+    suspend fun undo(logId: String): ToolExecution {
+        val log = repository.getActionLog(logId)
+            ?: return ToolExecution(null, false, "找不到这条操作记录")
+        if (log.undoneAt != null) return ToolExecution(log.id, false, "这条操作已经撤销")
+        return runCatching {
+            when (log.toolName) {
+                "create_entry" -> log.targetId?.let { repository.deleteEntry(it) }
+                "create_calendar_event" -> log.targetId?.let { repository.deleteCalendarItem(it) }
+                "create_calendar_events" -> {
+                    val ids = JSONArray(requireNotNull(log.afterJson) { "缺少批量日程快照" })
+                    for (index in 0 until ids.length()) repository.deleteCalendarItem(ids.getString(index))
+                }
+                "save_agent_memory" -> {
+                    val memoryId = requireNotNull(log.targetId) { "缺少记忆 ID" }
+                    if (log.beforeJson == null) repository.deleteAgentMemory(memoryId)
+                    else repository.saveAgentMemory(decodeAgentMemory(log.beforeJson))
+                }
+                "save_daily_state" -> {
+                    val date = LocalDate.parse(requireNotNull(log.targetId) { "缺少状态日期" })
+                    if (log.beforeJson == null) repository.deleteDailyState(date)
+                    else repository.saveDailyState(decodeDailyState(log.beforeJson))
+                }
+                "update_entry" -> {
+                    val before = requireNotNull(log.beforeJson) { "缺少撤销快照" }
+                    val entry = decodeEntry(before)
+                    repository.saveEntry(
+                        id = entry.id,
+                        kind = entry.kind,
+                        title = entry.title,
+                        document = com.jingjing.xinyu.domain.model.RichDocumentCodec.decode(entry.documentJson, entry.plainText),
+                        isAiDraft = entry.isAiDraft,
+                    )
+                }
+                else -> error("这类操作暂不支持撤销")
+            }
+            repository.saveActionLog(log.copy(status = "UNDONE", undoneAt = LocalDateTime.now().toString()))
+            ToolExecution(log.id, true, "已撤销：${log.reason}")
+        }.getOrElse { ToolExecution(log.id, false, "撤销失败：${it.message.orEmpty()}") }
+    }
+
+    private suspend fun createEntry(call: ParsedToolCall): ToolExecution {
+        val args = call.arguments
+        val kind = EntryKind.valueOf(args.getString("kind"))
+        val title = args.getString("title").trim()
+        val plainText = args.getString("plain_text").trim()
+        require(title.isNotBlank() || plainText.isNotBlank()) { "标题和正文不能同时为空" }
+        val created = repository.saveEntry(
+            id = null,
+            kind = kind,
+            title = title,
+            document = RichDocument.fromPlainText(plainText),
+            isAiDraft = kind == EntryKind.JOURNAL,
+        )
+        val log = newLog(call, created.id, before = null, after = encodeEntry(created))
+        repository.saveActionLog(log)
+        return ToolExecution(log.id, true, "已新建“${created.title}”，可以撤销")
+    }
+
+    private suspend fun updateEntry(call: ParsedToolCall): ToolExecution {
+        val args = call.arguments
+        val id = args.getString("entry_id")
+        val expectedRevision = args.getInt("expected_revision")
+        val old = repository.getEntry(id) ?: error("记录不存在：$id")
+        require(old.revision == expectedRevision) { "记录已被修改，请重新读取后再试" }
+        val newTitle = if (args.has("title") && !args.isNull("title")) args.getString("title") else old.title
+        val newText = if (args.has("plain_text") && !args.isNull("plain_text")) args.getString("plain_text") else old.plainText
+        require(newTitle != old.title || newText != old.plainText) { "没有实际修改内容" }
+        val updated = repository.saveEntry(
+            id = old.id,
+            kind = old.kind,
+            title = newTitle,
+            document = RichDocument.fromPlainText(newText),
+            isAiDraft = old.isAiDraft,
+        )
+        val log = newLog(call, old.id, encodeEntry(old), encodeEntry(updated))
+        repository.saveActionLog(log)
+        return ToolExecution(log.id, true, "已修改“${updated.title}”，可以撤销")
+    }
+
+    private suspend fun createCalendarEvent(call: ParsedToolCall): ToolExecution {
+        val args = call.arguments
+        val title = args.getString("title").trim()
+        val startsAt = LocalDateTime.parse(args.getString("starts_at"))
+        val duration = args.getInt("duration_minutes")
+        require(title.isNotBlank()) { "日程标题不能为空" }
+        require(startsAt.year in 2000..2100) { "日程年份不合理：${startsAt.year}" }
+        require(duration in 1..1440) { "日程时长必须在 1 到 1440 分钟之间" }
+        val item = CalendarItem(
+            id = UUID.randomUUID().toString(),
+            title = title,
+            startsAt = startsAt,
+            durationMinutes = duration,
+            accent = 0xFF747BA8,
+        )
+        repository.saveCalendarItem(item)
+        val persisted = requireNotNull(repository.getCalendarItem(item.id)) { "日程保存后回读失败" }
+        require(persisted == item) { "日程保存结果与请求不一致" }
+        val log = newLog(call, persisted.id, before = null, after = encodeCalendar(persisted))
+        repository.saveActionLog(log)
+        return ToolExecution(log.id, true, "App 已验证写入：${formatCalendar(persisted)}；可以撤销")
+    }
+
+    private suspend fun createCalendarEvents(call: ParsedToolCall): ToolExecution {
+        val eventsJson = call.arguments.getJSONArray("events")
+        require(eventsJson.length() in 2..30) { "批量日程数量必须在 2 到 30 条之间" }
+        val items = buildList {
+            for (index in 0 until eventsJson.length()) {
+                val source = eventsJson.getJSONObject(index)
+                val title = source.getString("title").trim()
+                val startsAt = LocalDateTime.parse(source.getString("starts_at"))
+                val duration = source.getInt("duration_minutes")
+                require(title.isNotBlank()) { "第 ${index + 1} 条日程标题不能为空" }
+                require(startsAt.year in 2000..2100) { "第 ${index + 1} 条日程年份不合理：${startsAt.year}" }
+                require(duration in 1..1440) { "第 ${index + 1} 条日程时长必须在 1 到 1440 分钟之间" }
+                add(
+                    CalendarItem(
+                        id = UUID.randomUUID().toString(),
+                        title = title,
+                        startsAt = startsAt,
+                        durationMinutes = duration,
+                        accent = 0xFF747BA8,
+                    ),
+                )
+            }
+        }
+        repository.saveCalendarItems(items)
+        val persisted = items.map { item ->
+            requireNotNull(repository.getCalendarItem(item.id)) { "“${item.title}”保存后回读失败" }
+        }
+        require(persisted == items) { "批量日程保存结果与请求不一致" }
+        val log = newLog(
+            call = call,
+            targetId = null,
+            before = null,
+            after = JSONArray(persisted.map { it.id }).toString(),
+        )
+        repository.saveActionLog(log)
+        val range = persisted.minOf { it.startsAt }.toLocalDate().let { first ->
+            val last = persisted.maxOf { it.startsAt }.toLocalDate()
+            if (first == last) first.toString() else "$first 至 $last"
+        }
+        return ToolExecution(
+            log.id,
+            true,
+            "App 已验证批量写入 ${persisted.size} 条日程（$range）：${persisted.joinToString("、") { it.title }}；可以撤销",
+        )
+    }
+
+    private suspend fun saveAgentMemory(call: ParsedToolCall, callerAgentId: String): ToolExecution {
+        val args = call.arguments
+        val memoryId = args.optString("memory_id").trim().takeIf { it.isNotBlank() }
+        val previous = memoryId?.let { id ->
+            requireNotNull(repository.getAgentMemory(id)) { "要修改的记忆不存在" }.also { memory ->
+                require(memory.agentId == callerAgentId) { "不能读取或修改其他角色的记忆" }
+            }
+        }
+        val content = args.getString("content").trim()
+        require(content.isNotBlank()) { "记忆正文不能为空" }
+        require(content.length <= 2_000) { "单条记忆不能超过 2000 字" }
+        val now = LocalDateTime.now()
+        val memory = AgentMemory(
+            id = previous?.id ?: "memory-${UUID.randomUUID()}",
+            agentId = callerAgentId,
+            content = content,
+            category = AgentMemoryCategory.valueOf(args.getString("category")),
+            importance = args.getInt("importance").coerceIn(1, 5),
+            source = AgentMemorySource.AGENT,
+            createdAt = previous?.createdAt ?: now,
+            updatedAt = now,
+        )
+        val persisted = repository.saveAgentMemory(memory)
+        require(persisted.agentId == callerAgentId) { "记忆归属校验失败" }
+        val log = newLog(call, persisted.id, previous?.let(::encodeAgentMemory), encodeAgentMemory(persisted))
+        repository.saveActionLog(log)
+        return ToolExecution(log.id, true, "App 已验证${if (previous == null) "记住" else "更新记忆"}：${persisted.content.take(80)}")
+    }
+
+    private suspend fun saveDailyState(call: ParsedToolCall): ToolExecution {
+        val args = call.arguments
+        val date = LocalDate.parse(args.getString("date"))
+        val old = repository.getDailyState(date)
+        val state = DailyState(
+            date = date,
+            mood = args.getInt("mood"),
+            energy = args.getInt("energy"),
+            stress = args.getInt("stress"),
+            social = args.getInt("social"),
+            sleep = old?.sleep ?: 3,
+            source = StateSource.AI_INFERRED,
+            confidence = 0.65f,
+            note = args.optString("note").trim(),
+        )
+        repository.saveDailyState(state)
+        val log = newLog(call, date.toString(), old?.let(::encodeDailyState), encodeDailyState(state))
+        repository.saveActionLog(log)
+        return ToolExecution(log.id, true, "已记录 ${date} 的心情与状态，可以撤销或在主页调整")
+    }
+
+    private fun newLog(call: ParsedToolCall, targetId: String?, before: String?, after: String?): AiActionLogEntity =
+        AiActionLogEntity(
+            id = UUID.randomUUID().toString(),
+            callId = call.callId,
+            toolName = call.name,
+            reason = call.arguments.optString("reason", "AI 应用户要求执行"),
+            targetId = targetId,
+            beforeJson = before,
+            afterJson = after,
+            status = "EXECUTED",
+            createdAt = LocalDateTime.now().toString(),
+            undoneAt = null,
+        )
+
+    private fun encodeEntry(entry: Entry): String = JSONObject()
+        .put("id", entry.id)
+        .put("kind", entry.kind.name)
+        .put("title", entry.title)
+        .put("plainText", entry.plainText)
+        .put("documentJson", entry.documentJson)
+        .put("logicalDate", entry.logicalDate.toString())
+        .put("revision", entry.revision)
+        .put("isAiDraft", entry.isAiDraft)
+        .toString()
+
+    private fun decodeEntry(value: String): Entry {
+        val source = JSONObject(value)
+        return Entry(
+            id = source.getString("id"),
+            kind = EntryKind.valueOf(source.getString("kind")),
+            title = source.getString("title"),
+            plainText = source.getString("plainText"),
+            documentJson = source.optString("documentJson"),
+            logicalDate = java.time.LocalDate.parse(source.getString("logicalDate")),
+            updatedAt = LocalDateTime.now(),
+            revision = source.optInt("revision"),
+            isAiDraft = source.optBoolean("isAiDraft"),
+        )
+    }
+
+    private fun encodeCalendar(item: CalendarItem): String = JSONObject()
+        .put("id", item.id)
+        .put("title", item.title)
+        .put("startsAt", item.startsAt.toString())
+        .put("durationMinutes", item.durationMinutes)
+        .toString()
+
+    private fun formatCalendar(item: CalendarItem): String =
+        "${item.startsAt.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))} · ${item.title}"
+
+    private fun encodeAgentMemory(memory: AgentMemory): String = JSONObject()
+        .put("id", memory.id)
+        .put("agentId", memory.agentId)
+        .put("content", memory.content)
+        .put("category", memory.category.name)
+        .put("importance", memory.importance)
+        .put("source", memory.source.name)
+        .put("createdAt", memory.createdAt.toString())
+        .put("updatedAt", memory.updatedAt.toString())
+        .toString()
+
+    private fun decodeAgentMemory(value: String): AgentMemory {
+        val source = JSONObject(value)
+        return AgentMemory(
+            id = source.getString("id"),
+            agentId = source.getString("agentId"),
+            content = source.getString("content"),
+            category = AgentMemoryCategory.valueOf(source.getString("category")),
+            importance = source.getInt("importance"),
+            source = AgentMemorySource.valueOf(source.getString("source")),
+            createdAt = LocalDateTime.parse(source.getString("createdAt")),
+            updatedAt = LocalDateTime.parse(source.getString("updatedAt")),
+        )
+    }
+
+    private fun encodeDailyState(state: DailyState): String = JSONObject()
+        .put("date", state.date.toString())
+        .put("mood", state.mood)
+        .put("energy", state.energy)
+        .put("stress", state.stress)
+        .put("social", state.social)
+        .put("sleep", state.sleep)
+        .put("source", state.source.name)
+        .put("confidence", state.confidence)
+        .put("note", state.note)
+        .toString()
+
+    private fun decodeDailyState(value: String): DailyState {
+        val source = JSONObject(value)
+        return DailyState(
+            date = LocalDate.parse(source.getString("date")),
+            mood = source.getInt("mood"),
+            energy = source.getInt("energy"),
+            stress = source.getInt("stress"),
+            social = source.getInt("social"),
+            sleep = source.optInt("sleep", 3),
+            source = StateSource.valueOf(source.getString("source")),
+            confidence = if (source.isNull("confidence")) null else source.getDouble("confidence").toFloat(),
+            note = source.optString("note"),
+        )
+    }
+}

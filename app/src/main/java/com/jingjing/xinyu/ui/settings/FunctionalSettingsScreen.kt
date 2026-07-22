@@ -1,0 +1,445 @@
+package com.jingjing.xinyu.ui.settings
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.jingjing.xinyu.R
+import com.jingjing.xinyu.data.backup.BackupCandidate
+import com.jingjing.xinyu.data.settings.AiProvider
+import com.jingjing.xinyu.data.settings.AppSettings
+import com.jingjing.xinyu.data.settings.CompanionMode
+import com.jingjing.xinyu.data.settings.DEFAULT_COMPANION_PROMPT
+import com.jingjing.xinyu.data.settings.ThemePreference
+import com.jingjing.xinyu.domain.chat.ChatReplyPreferencesCodec
+import com.jingjing.xinyu.domain.chat.DEFAULT_PRIVATE_REPLY_CHARACTERS
+import com.jingjing.xinyu.domain.chat.PRIMARY_AGENT_ID
+import com.jingjing.xinyu.ui.AppViewModel
+import com.jingjing.xinyu.ui.components.LocalFileImage
+import com.jingjing.xinyu.ui.components.SectionLabel
+import com.jingjing.xinyu.ui.components.SoftCard
+import com.jingjing.xinyu.ui.components.StatusPill
+import com.jingjing.xinyu.ui.theme.LavenderMist
+import com.jingjing.xinyu.ui.theme.MoonMist
+import com.jingjing.xinyu.ui.theme.RoseMist
+import java.time.LocalDate
+import java.time.LocalTime
+
+@Composable
+fun FunctionalSettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
+    val stored by viewModel.settings.collectAsStateWithLifecycle()
+    val storedKey by viewModel.apiKey.collectAsStateWithLifecycle()
+    val aiBusy by viewModel.isAiReplying.collectAsStateWithLifecycle()
+    val backupBusy by viewModel.isBackupBusy.collectAsStateWithLifecycle()
+    var draft by remember { mutableStateOf(stored) }
+    var apiKeyDraft by remember { mutableStateOf(storedKey) }
+    var qiuyePrivateReplyLimit by rememberSaveable { mutableStateOf(DEFAULT_PRIVATE_REPLY_CHARACTERS.toString()) }
+    var dirty by remember { mutableStateOf(false) }
+    var restoreCandidate by remember { mutableStateOf<BackupCandidate?>(null) }
+
+    LaunchedEffect(stored) {
+        if (!dirty) {
+            draft = stored
+            qiuyePrivateReplyLimit = ChatReplyPreferencesCodec.decode(stored.chatReplyPreferencesJson)
+                .privateLimit(PRIMARY_AGENT_ID)
+                .toString()
+        }
+    }
+    LaunchedEffect(storedKey) { if (!dirty) apiKeyDraft = storedKey }
+
+    val companionAvatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        uri?.let {
+            viewModel.copyImage(it, "avatar") { path ->
+                draft = draft.copy(companionAvatarPath = path)
+                dirty = true
+            }
+        }
+    }
+    val userAvatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        uri?.let {
+            viewModel.copyImage(it, "avatar") { path ->
+                draft = draft.copy(userAvatarPath = path)
+                dirty = true
+            }
+        }
+    }
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        uri?.let(viewModel::exportBackup)
+    }
+    val restoreLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { viewModel.inspectBackup(it) { candidate -> restoreCandidate = candidate } }
+    }
+
+    restoreCandidate?.let { candidate ->
+        AlertDialog(
+            onDismissRequest = { restoreCandidate = null },
+            title = { Text("覆盖当前数据？") },
+            text = {
+                Text(
+                    "备份包含 ${candidate.preview.entries} 条记录、${candidate.preview.states} 天状态、" +
+                        "${candidate.preview.calendarItems} 个日程、${candidate.preview.chatMessages} 条消息、" +
+                        "${candidate.preview.agents} 个角色、${candidate.preview.conversations} 个会话和 ${candidate.preview.attachments} 个附件。\n\n" +
+                        "继续后会先生成恢复前快照，再覆盖当前内容。API Key 不会改变。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.restoreBackup(candidate)
+                    restoreCandidate = null
+                }) { Text("生成快照并恢复") }
+            },
+            dismissButton = { TextButton(onClick = { restoreCandidate = null }) { Text("取消") } },
+        )
+    }
+
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).verticalScroll(rememberScrollState()).imePadding().padding(horizontal = 20.dp)) {
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回") }
+            Column(Modifier.weight(1f)) {
+                Text("设置", style = MaterialTheme.typography.headlineMedium)
+                Text("所有参数都保存在本机", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (dirty) StatusPill("未保存", color = MoonMist)
+        }
+        Spacer(Modifier.height(18.dp))
+
+        SectionLabel("陪伴者")
+        Spacer(Modifier.height(10.dp))
+        SoftCard(Modifier.fillMaxWidth(), MaterialTheme.colorScheme.surface) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (draft.userAvatarPath.isNotBlank()) {
+                    LocalFileImage(draft.userAvatarPath, "用户头像", Modifier.size(56.dp).clip(CircleShape))
+                } else {
+                    Surface(Modifier.size(56.dp), shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                            Text(draft.userName.trim().take(1).ifBlank { "我" }, style = MaterialTheme.typography.titleLarge)
+                        }
+                    }
+                }
+                Spacer(Modifier.size(14.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("你的头像", style = MaterialTheme.typography.titleMedium)
+                    Text("显示在聊天气泡右侧", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    TextButton(onClick = { userAvatarPicker.launch("image/*") }) { Text("换头像") }
+                    if (draft.userAvatarPath.isNotBlank()) {
+                        TextButton(onClick = { draft = draft.copy(userAvatarPath = ""); dirty = true }) { Text("恢复默认") }
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (draft.companionAvatarPath.isNotBlank()) {
+                    LocalFileImage(draft.companionAvatarPath, "陪伴者头像", Modifier.size(64.dp).clip(CircleShape))
+                } else {
+                    Image(
+                        painter = painterResource(R.drawable.avatar_qiuye),
+                        contentDescription = "秋叶默认头像",
+                        modifier = Modifier.size(64.dp).clip(CircleShape),
+                        contentScale = ContentScale.Crop,
+                    )
+                }
+                Spacer(Modifier.size(14.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("头像与名称", style = MaterialTheme.typography.titleMedium)
+                    Text("可以随时替换，不影响聊天记录", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    TextButton(onClick = { companionAvatarPicker.launch("image/*") }) { Text("换头像") }
+                    if (draft.companionAvatarPath.isNotBlank()) {
+                        TextButton(onClick = { draft = draft.copy(companionAvatarPath = ""); dirty = true }) { Text("恢复默认") }
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(draft.userName, { draft = draft.copy(userName = it); dirty = true }, label = { Text("你的称呼") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(draft.companionName, { draft = draft.copy(companionName = it); dirty = true }, label = { Text("AI 的名字") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        }
+
+        Spacer(Modifier.height(22.dp))
+        SectionLabel("AI 提供商")
+        Spacer(Modifier.height(10.dp))
+        SoftCard(Modifier.fillMaxWidth(), MaterialTheme.colorScheme.surface) {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                AiProvider.entries.forEach { provider ->
+                    Surface(
+                        modifier = Modifier.clickable {
+                            draft = draft.copy(provider = provider, baseUrl = provider.defaultBaseUrl, model = provider.defaultModel)
+                            dirty = true
+                        },
+                        color = if (draft.provider == provider) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = if (draft.provider == provider) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                        shape = RoundedCornerShape(14.dp),
+                    ) { Text(provider.displayName, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(draft.baseUrl, { draft = draft.copy(baseUrl = it); dirty = true }, label = { Text("Base URL（HTTPS）") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(draft.model, { draft = draft.copy(model = it); dirty = true }, label = { Text("模型名称") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                apiKeyDraft,
+                { apiKeyDraft = it; dirty = true },
+                label = { Text("API Key") },
+                supportingText = { Text("使用 Android Keystore 加密，不进入备份") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { saveDraft(viewModel, draft, apiKeyDraft) { dirty = false } }) { Text("保存 AI 设置") }
+                TextButton(enabled = !aiBusy, onClick = {
+                    if (validateSettings(viewModel, draft)) viewModel.testAiConnection(draft, apiKeyDraft)
+                }) { Text(if (aiBusy) "测试中…" else "测试连接") }
+            }
+        }
+
+        Spacer(Modifier.height(22.dp))
+        SectionLabel("AI 长期记忆")
+        Spacer(Modifier.height(10.dp))
+        SoftCard(Modifier.fillMaxWidth(), MaterialTheme.colorScheme.surface) {
+            Text("历史检索命中前后各 ${draft.chatRecallContextRadius} 条消息", style = MaterialTheme.typography.titleMedium)
+            Slider(
+                value = draft.chatRecallContextRadius.toFloat(),
+                onValueChange = {
+                    draft = draft.copy(chatRecallContextRadius = it.toInt().coerceIn(2, 12))
+                    dirty = true
+                },
+                valueRange = 2f..12f,
+                steps = 9,
+            )
+            Text(
+                "默认前后各 5 条。数值越大，旧话题的语境越完整，但每次检索消耗的输入 token 与响应时间也会增加。每个角色只能检索自己当前仍在其中的会话。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(
+                value = qiuyePrivateReplyLimit,
+                onValueChange = { value ->
+                    qiuyePrivateReplyLimit = value.filter(Char::isDigit).take(4)
+                    value.toIntOrNull()?.let { parsed ->
+                        val preferences = ChatReplyPreferencesCodec.decode(draft.chatReplyPreferencesJson)
+                            .withPrivateLimit(PRIMARY_AGENT_ID, parsed)
+                        draft = draft.copy(chatReplyPreferencesJson = ChatReplyPreferencesCodec.encode(preferences))
+                        dirty = true
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("秋叶私聊最长回复字数") },
+                supportingText = { Text("范围 40–4000；超过一条气泡时会自然拆开发送") },
+                singleLine = true,
+            )
+        }
+
+        Spacer(Modifier.height(22.dp))
+        SectionLabel("陪伴的距离")
+        Spacer(Modifier.height(10.dp))
+        SoftCard(Modifier.fillMaxWidth(), MaterialTheme.colorScheme.surface) {
+            Text("陪伴模式", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                CompanionMode.entries.forEach { mode ->
+                    Surface(
+                        modifier = Modifier.clickable { draft = draft.copy(companionMode = mode); dirty = true },
+                        color = if (draft.companionMode == mode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = if (draft.companionMode == mode) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                        shape = RoundedCornerShape(14.dp),
+                    ) { Text(mode.displayName, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) }
+                }
+            }
+            Text(draft.companionMode.guidance, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(12.dp))
+            Text("每天主动关心 ${draft.careFrequency} 次", style = MaterialTheme.typography.titleMedium)
+            Slider(
+                value = draft.careFrequency.toFloat(),
+                onValueChange = { draft = draft.copy(careFrequency = it.toInt()); dirty = true },
+                valueRange = 0f..3f,
+                steps = 2,
+            )
+            SettingSwitch("安静时段", "这段时间不主动发消息", draft.quietHoursEnabled) { draft = draft.copy(quietHoursEnabled = it); dirty = true }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(draft.quietStart, { draft = draft.copy(quietStart = it); dirty = true }, label = { Text("开始") }, modifier = Modifier.weight(1f), singleLine = true)
+                OutlinedTextField(draft.quietEnd, { draft = draft.copy(quietEnd = it); dirty = true }, label = { Text("结束") }, modifier = Modifier.weight(1f), singleLine = true)
+            }
+            Spacer(Modifier.height(8.dp))
+            SettingSwitch("每日生成日记草稿", "次日 05:00 整理前一个逻辑日", draft.journalGenerationEnabled) { draft = draft.copy(journalGenerationEnabled = it); dirty = true }
+            Spacer(Modifier.height(12.dp))
+            SettingSwitch(
+                "允许群聊里的 AI 主动开场",
+                "默认关闭；只有同时开启了主动聊天的群聊会参与",
+                draft.proactiveChatEnabled,
+            ) { draft = draft.copy(proactiveChatEnabled = it); dirty = true }
+            Text("主动开场最短间隔 ${draft.proactiveMinimumIntervalMinutes / 60} 小时", style = MaterialTheme.typography.titleSmall)
+            Slider(
+                value = (draft.proactiveMinimumIntervalMinutes / 60f).coerceIn(2f, 48f),
+                onValueChange = { draft = draft.copy(proactiveMinimumIntervalMinutes = it.toInt().coerceAtLeast(2) * 60); dirty = true },
+                valueRange = 2f..48f,
+                steps = 45,
+            )
+            Text("每次无人参与时最多 ${draft.proactiveMaxMessages} 条 AI 消息", style = MaterialTheme.typography.titleSmall)
+            Slider(
+                value = draft.proactiveMaxMessages.toFloat(),
+                onValueChange = { draft = draft.copy(proactiveMaxMessages = it.toInt().coerceIn(1, 20)); dirty = true },
+                valueRange = 1f..20f,
+                steps = 18,
+            )
+            Text(
+                "达到时间只是获得开场资格，不保证一定打扰；连续两位角色选择沉默会提前结束，最后 3 条会被要求自然收束。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        Spacer(Modifier.height(22.dp))
+        SectionLabel("AI 人格提示词", action = "可查看、修改与重置")
+        Spacer(Modifier.height(10.dp))
+        SoftCard(Modifier.fillMaxWidth(), MaterialTheme.colorScheme.surface) {
+            Text("固定的工具安全协议不会被这段文字覆盖。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = draft.systemPrompt,
+                onValueChange = { draft = draft.copy(systemPrompt = it); dirty = true },
+                modifier = Modifier.fillMaxWidth(),
+                minLines = 10,
+                label = { Text("人格与表达规则") },
+            )
+            TextButton(onClick = { draft = draft.copy(systemPrompt = DEFAULT_COMPANION_PROMPT); dirty = true }) { Text("恢复默认提示词") }
+        }
+
+        Spacer(Modifier.height(22.dp))
+        SectionLabel("外观")
+        Spacer(Modifier.height(10.dp))
+        SoftCard(Modifier.fillMaxWidth(), MaterialTheme.colorScheme.surface) {
+            Text("主题模式", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                ThemePreference.entries.forEach { preference ->
+                    Surface(
+                        modifier = Modifier.clickable { draft = draft.copy(themePreference = preference); dirty = true },
+                        color = if (draft.themePreference == preference) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = if (draft.themePreference == preference) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                        shape = RoundedCornerShape(14.dp),
+                    ) { Text(preference.displayName, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text("保存后立即切换；跟随系统会在夜间自动使用深夜配色。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+
+        Spacer(Modifier.height(22.dp))
+        SectionLabel("备份与恢复")
+        Spacer(Modifier.height(10.dp))
+        SoftCard(Modifier.fillMaxWidth(), MaterialTheme.colorScheme.surface) {
+            Text("备份包含记录、状态、日历、聊天、非敏感设置和图片。文件本身含私人内容，请妥善保存。", style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    enabled = !backupBusy,
+                    onClick = { exportLauncher.launch("Wujian-${LocalDate.now()}.wujian-backup") },
+                ) { Text("导出完整备份") }
+                TextButton(
+                    enabled = !backupBusy,
+                    onClick = { restoreLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
+                ) { Text("恢复备份") }
+            }
+            if (backupBusy) Text("正在校验或写入，请不要关闭 App……", style = MaterialTheme.typography.labelMedium)
+        }
+
+        Spacer(Modifier.height(22.dp))
+        Button(
+            onClick = { saveDraft(viewModel, draft, apiKeyDraft) { dirty = false } },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("保存全部设置") }
+        Spacer(Modifier.height(18.dp))
+        Text("雾笺 · Wujian 0.6.1", modifier = Modifier.align(Alignment.CenterHorizontally), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(32.dp))
+    }
+}
+
+private fun saveDraft(viewModel: AppViewModel, draft: AppSettings, key: String, onSaved: () -> Unit) {
+    if (!validateSettings(viewModel, draft)) return
+    viewModel.saveSettings(draft.copy(userName = draft.userName.trim().ifBlank { "井井" }, companionName = draft.companionName.trim().ifBlank { "秋叶" }))
+    viewModel.saveApiKey(key)
+    onSaved()
+}
+
+private fun validateSettings(viewModel: AppViewModel, draft: AppSettings): Boolean {
+    if (!draft.baseUrl.startsWith("https://")) {
+        viewModel.report("Base URL 必须以 https:// 开头")
+        return false
+    }
+    if (draft.model.isBlank()) {
+        viewModel.report("模型名称不能为空")
+        return false
+    }
+    if (runCatching { LocalTime.parse(draft.quietStart); LocalTime.parse(draft.quietEnd) }.isFailure) {
+        viewModel.report("安静时段请使用 HH:mm，例如 01:00")
+        return false
+    }
+    if (draft.systemPrompt.isBlank()) {
+        viewModel.report("人格提示词不能为空")
+        return false
+    }
+    return true
+}
+
+@Composable
+private fun SettingSwitch(title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked, onCheckedChange = onChange)
+    }
+}

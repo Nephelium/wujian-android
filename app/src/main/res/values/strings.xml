@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">雾笺</string>
+    <string name="widget_name">雾笺 · 此刻</string>
+    <string name="widget_description">直接记录随手记、轮换查看日程，或从桌面和秋叶对话。</string>
+    <string name="widget_compact_name">雾笺 · 小窗</string>
+    <string name="widget_compact_description">2×2 的雾笺小窗：随手记、日程与秋叶。</string>
+    <string name="widget_schedule_empty">接下来没有日程</string>
+    <string name="widget_quick_note">＋ 随手记</string>
+    <string name="widget_calendar">＋ 新建日程</string>
+    <string name="widget_ai_default">✦ 秋叶</string>
+    <string name="widget_compact_note">记</string>
+    <string name="widget_compact_calendar">历</string>
+    <string name="widget_compact_ai">秋叶</string>
+</resources>

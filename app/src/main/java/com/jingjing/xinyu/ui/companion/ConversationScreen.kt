@@ -1,0 +1,496 @@
+package com.jingjing.xinyu.ui.companion
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.jingjing.xinyu.R
+import com.jingjing.xinyu.domain.chat.AgentProfile
+import com.jingjing.xinyu.domain.chat.ChatReplyPreferences
+import com.jingjing.xinyu.domain.chat.ChatReplyPreferencesCodec
+import com.jingjing.xinyu.domain.chat.DEFAULT_GROUP_REPLY_CHARACTERS
+import com.jingjing.xinyu.domain.chat.Conversation
+import com.jingjing.xinyu.domain.chat.ConversationMessage
+import com.jingjing.xinyu.domain.chat.ConversationScrollAction
+import com.jingjing.xinyu.domain.chat.ConversationScrollPolicy
+import com.jingjing.xinyu.domain.chat.ConversationType
+import com.jingjing.xinyu.domain.chat.PRIMARY_AGENT_ID
+import com.jingjing.xinyu.domain.chat.SenderKind
+import com.jingjing.xinyu.ui.AppViewModel
+import com.jingjing.xinyu.ui.components.LocalFileImage
+import com.jingjing.xinyu.ui.components.MarkdownText
+import com.jingjing.xinyu.ui.components.GroupAvatar
+import com.jingjing.xinyu.ui.components.ProfileAvatar
+import kotlin.math.absoluteValue
+
+@Composable
+fun ConversationScreen(
+    conversationId: String,
+    viewModel: AppViewModel,
+    onBack: () -> Unit,
+) {
+    val allConversations by viewModel.conversations.collectAsStateWithLifecycle()
+    val allAgents by viewModel.agents.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val replyPreferences = remember(settings.chatReplyPreferencesJson) {
+        ChatReplyPreferencesCodec.decode(settings.chatReplyPreferencesJson)
+    }
+    val replyingIds by viewModel.replyingConversationIds.collectAsStateWithLifecycle()
+    val messages by viewModel.observeConversationMessages(conversationId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val memberIds by viewModel.observeConversationMemberIds(conversationId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val conversation = allConversations.firstOrNull { it.id == conversationId }
+    val agentMap = allAgents.associateBy { it.id }
+    val replying = conversationId in replyingIds
+    var input by rememberSaveable(conversationId, stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(""))
+    }
+    val pendingImages = remember(conversationId) { mutableStateListOf<String>() }
+    val listState = rememberLazyListState()
+    var initialPositioned by remember(conversationId) { mutableStateOf(false) }
+    var previousMessageCount by remember(conversationId) { mutableStateOf(0) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showMentionPicker by rememberSaveable { mutableStateOf(false) }
+    var confirmDisband by rememberSaveable { mutableStateOf(false) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        uri?.let { viewModel.copyImage(it, "chat") { path -> pendingImages += path } }
+    }
+
+    LaunchedEffect(conversationId) { viewModel.markConversationRead(conversationId) }
+    LaunchedEffect(messages.size) {
+        val lastVisibleIndex = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+        when (
+            ConversationScrollPolicy.decide(
+                initialPositioned = initialPositioned,
+                previousMessageCount = previousMessageCount,
+                newMessageCount = messages.size,
+                lastVisibleItemIndex = lastVisibleIndex,
+            )
+        ) {
+            ConversationScrollAction.JUMP_TO_LATEST -> listState.scrollToItem(messages.lastIndex)
+            ConversationScrollAction.FOLLOW_LATEST -> listState.animateScrollToItem(messages.lastIndex)
+            ConversationScrollAction.NONE -> Unit
+        }
+        if (messages.isNotEmpty()) {
+            initialPositioned = true
+            previousMessageCount = messages.size
+        }
+        viewModel.markConversationRead(conversationId)
+    }
+
+    if (conversation == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("会话不存在或正在载入……") }
+        return
+    }
+    val background = chatBackground(conversation.backgroundKey)
+    val dark = MaterialTheme.colorScheme.background.luminance() < .35f
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        Image(painterResource(background), "聊天背景", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background.copy(alpha = if (dark) .86f else .56f)))
+        Column(Modifier.fillMaxSize().imePadding()) {
+            Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = .9f)) {
+                Row(Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
+                    if (conversation.type == ConversationType.GROUP) {
+                        GroupAvatar(
+                            members = memberIds.mapNotNull(agentMap::get),
+                            contentDescription = "${conversation.title}群头像",
+                            modifier = Modifier.size(38.dp),
+                            userName = settings.userName,
+                            userAvatarPath = settings.userAvatarPath,
+                        )
+                        Spacer(Modifier.size(9.dp))
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(conversation.title, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            when {
+                                replying && conversation.type == ConversationType.DIRECT -> "对方正在输入中……"
+                                replying -> "群成员正在输入中……"
+                                conversation.type == ConversationType.GROUP -> "群聊 · ${memberIds.size} 位成员"
+                                else -> "私聊"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    IconButton(onClick = { showSettings = true }) { Icon(Icons.Filled.Settings, "会话设置") }
+                }
+            }
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                items(messages, key = { it.id }) { message ->
+                    ConversationBubble(message, agentMap, conversation, settings.userName, settings.userAvatarPath)
+                }
+            }
+            if (pendingImages.isNotEmpty()) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    pendingImages.forEach { path ->
+                        Box(Modifier.size(58.dp)) {
+                            LocalFileImage(path, "待发送图片", Modifier.fillMaxSize().clip(RoundedCornerShape(11.dp)))
+                            Text("×", Modifier.align(Alignment.TopEnd).background(MaterialTheme.colorScheme.surface, CircleShape).clickable { pendingImages.remove(path) }.padding(horizontal = 5.dp))
+                        }
+                    }
+                }
+            }
+            if (showMentionPicker && conversation.type == ConversationType.GROUP) {
+                Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = .96f), tonalElevation = 2.dp) {
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(androidx.compose.foundation.rememberScrollState()).padding(horizontal = 12.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        memberIds.mapNotNull(agentMap::get).forEach { member ->
+                            TextButton(onClick = {
+                                val mention = "@${member.name} "
+                                if (!input.text.contains(mention)) {
+                                    val start = input.selection.min.coerceIn(0, input.text.length)
+                                    val end = input.selection.max.coerceIn(start, input.text.length)
+                                    val prefix = if (start > 0 && !input.text[start - 1].isWhitespace()) " " else ""
+                                    val inserted = prefix + mention
+                                    val updated = input.text.replaceRange(start, end, inserted)
+                                    input = TextFieldValue(updated, TextRange(start + inserted.length))
+                                }
+                                showMentionPicker = false
+                            }) { Text("@${member.name}") }
+                        }
+                    }
+                }
+            }
+            Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = .9f)) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp), verticalAlignment = Alignment.Bottom) {
+                    IconButton(onClick = { picker.launch("image/*") }) { Icon(Icons.Filled.Add, "发送图片") }
+                    if (conversation.type == ConversationType.GROUP) {
+                        TextButton(onClick = { showMentionPicker = !showMentionPicker }) { Text("@") }
+                    }
+                    OutlinedTextField(
+                        value = input,
+                        onValueChange = { input = it },
+                        modifier = Modifier.weight(1f),
+                        placeholder = { Text("说点什么……") },
+                        maxLines = 5,
+                        shape = RoundedCornerShape(20.dp),
+                        trailingIcon = {
+                            IconButton(
+                                enabled = input.text.isNotBlank() || pendingImages.isNotEmpty(),
+                                onClick = {
+                                    val text = input.text
+                                    val images = pendingImages.toList()
+                                    viewModel.sendConversationMessage(conversationId, text, images) {
+                                        input = TextFieldValue("")
+                                        pendingImages.clear()
+                                    }
+                                },
+                            ) { Icon(Icons.AutoMirrored.Filled.Send, "发送") }
+                        },
+                    )
+                }
+            }
+        }
+    }
+    if (showSettings) {
+        ConversationSettingsDialog(
+            conversation = conversation,
+            allAgents = allAgents,
+            initialMemberIds = memberIds,
+            replyPreferences = replyPreferences,
+            onDismiss = { showSettings = false },
+            onSave = { updated, updatedMembers, replyLimits ->
+                viewModel.updateConversation(updated, updatedMembers)
+                if (updated.type == ConversationType.GROUP) {
+                    viewModel.saveGroupReplyLimits(updated.id, replyLimits)
+                }
+                showSettings = false
+            },
+            onDisband = if (conversation.type == ConversationType.GROUP) {
+                { showSettings = false; confirmDisband = true }
+            } else null,
+        )
+    }
+    if (confirmDisband) {
+        AlertDialog(
+            onDismissRequest = { confirmDisband = false },
+            title = { Text("解散“${conversation.title}”？") },
+            text = { Text("群内消息、成员关系和自主会话记录会被删除，此操作无法撤销。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.disbandConversation(conversation.id) { onBack() }
+                    confirmDisband = false
+                }) { Text("解散群聊", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDisband = false }) { Text("取消") } },
+        )
+    }
+}
+
+@Composable
+private fun ConversationBubble(
+    message: ConversationMessage,
+    agents: Map<String, AgentProfile>,
+    conversation: Conversation,
+    userName: String,
+    userAvatarPath: String,
+) {
+    if (message.senderKind == SenderKind.SYSTEM) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+            Surface(
+                modifier = Modifier.widthIn(max = 320.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = .88f),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.CheckCircle,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(17.dp),
+                    )
+                    Column {
+                        Text("App 回执", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                        MarkdownText(message.text, compact = true)
+                    }
+                }
+            }
+        }
+        return
+    }
+    val fromUser = message.senderKind == SenderKind.USER
+    val agent = message.senderId?.let(agents::get)
+    val agentName = agent?.name ?: if (message.senderId != null) "已删除角色" else "雾笺"
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = if (fromUser) Arrangement.End else Arrangement.Start,
+        verticalAlignment = Alignment.Top,
+    ) {
+        if (!fromUser) {
+            ProfileAvatar(
+                imagePath = agent?.avatarPath.orEmpty(), fallbackText = if (agent == null) "删" else agentName,
+                fallbackDrawable = if (agent?.id == PRIMARY_AGENT_ID) R.drawable.avatar_qiuye else null,
+                contentDescription = "${agentName}头像", modifier = Modifier.size(38.dp),
+            )
+            Spacer(Modifier.size(7.dp))
+        }
+        Surface(
+            modifier = Modifier.widthIn(max = 300.dp),
+            color = if (fromUser) MaterialTheme.colorScheme.primaryContainer.copy(alpha = .96f) else MaterialTheme.colorScheme.surface.copy(alpha = .96f),
+            shape = RoundedCornerShape(18.dp, 18.dp, if (fromUser) 18.dp else 5.dp, if (fromUser) 5.dp else 18.dp),
+            shadowElevation = 1.dp,
+        ) {
+            Column(Modifier.padding(12.dp)) {
+                if (!fromUser && conversation.type == ConversationType.GROUP) {
+                    Text(agentName, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.height(4.dp))
+                }
+                message.attachmentPaths.forEach { path ->
+                    LocalFileImage(path, "聊天图片", Modifier.fillMaxWidth().height(210.dp).clip(RoundedCornerShape(13.dp)))
+                    Spacer(Modifier.height(7.dp))
+                }
+                if (message.text.isNotBlank()) {
+                    MarkdownText(message.text)
+                }
+            }
+        }
+        if (fromUser) {
+            Spacer(Modifier.size(7.dp))
+            ProfileAvatar(userAvatarPath, userName, "用户头像", Modifier.size(38.dp))
+        }
+    }
+}
+
+@Composable
+private fun ConversationSettingsDialog(
+    conversation: Conversation,
+    allAgents: List<AgentProfile>,
+    initialMemberIds: List<String>,
+    replyPreferences: ChatReplyPreferences,
+    onDismiss: () -> Unit,
+    onSave: (Conversation, List<String>, Map<String, Int>) -> Unit,
+    onDisband: (() -> Unit)?,
+) {
+    var title by rememberSaveable { mutableStateOf(conversation.title) }
+    var memberIds by remember(initialMemberIds) { mutableStateOf(initialMemberIds.toSet()) }
+    var proactive by rememberSaveable { mutableStateOf(conversation.proactiveEnabled) }
+    var hours by rememberSaveable { mutableStateOf((conversation.minimumSilenceMinutes / 60).toString()) }
+    var budget by rememberSaveable { mutableStateOf(conversation.maxAutonomousMessages.toString()) }
+    val replyLimitTexts = remember(conversation.id, initialMemberIds, replyPreferences) {
+        mutableStateMapOf<String, String>().apply {
+            initialMemberIds.forEach { agentId ->
+                put(agentId, replyPreferences.groupLimit(conversation.id, agentId).toString())
+            }
+        }
+    }
+    var backgroundIndex by rememberSaveable { mutableStateOf((conversation.backgroundKey.hashCode().absoluteValue % 4)) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("会话设置") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(onClick = { backgroundIndex = (backgroundIndex + 1) % 4 }) { Text("换一张聊天背景") }
+                if (conversation.type == ConversationType.GROUP) {
+                    OutlinedTextField(title, { title = it }, Modifier.fillMaxWidth(), label = { Text("群聊名称") }, singleLine = true)
+                    Text("群成员", style = MaterialTheme.typography.labelLarge)
+                    allAgents.forEach { agent ->
+                        Row(
+                            Modifier.fillMaxWidth().clickable {
+                                memberIds = if (agent.id in memberIds) {
+                                    memberIds - agent.id
+                                } else {
+                                    replyLimitTexts.putIfAbsent(agent.id, DEFAULT_GROUP_REPLY_CHARACTERS.toString())
+                                    memberIds + agent.id
+                                }
+                            },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(agent.id in memberIds, onCheckedChange = null)
+                            ProfileAvatar(
+                                agent.avatarPath,
+                                agent.name,
+                                "${agent.name}头像",
+                                Modifier.size(32.dp),
+                                if (agent.id == PRIMARY_AGENT_ID) R.drawable.avatar_qiuye else null,
+                            )
+                            Spacer(Modifier.size(8.dp))
+                            Text(agent.name)
+                        }
+                    }
+                    Text("群内最长回复字数", style = MaterialTheme.typography.labelLarge)
+                    allAgents.filter { it.id in memberIds }.forEach { agent ->
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            ProfileAvatar(
+                                agent.avatarPath,
+                                agent.name,
+                                "${agent.name}头像",
+                                Modifier.size(30.dp),
+                                if (agent.id == PRIMARY_AGENT_ID) R.drawable.avatar_qiuye else null,
+                            )
+                            Spacer(Modifier.size(8.dp))
+                            Text(agent.name, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                            OutlinedTextField(
+                                value = replyLimitTexts[agent.id] ?: DEFAULT_GROUP_REPLY_CHARACTERS.toString(),
+                                onValueChange = { replyLimitTexts[agent.id] = it.filter(Char::isDigit).take(4) },
+                                modifier = Modifier.weight(.72f),
+                                label = { Text("字数") },
+                                singleLine = true,
+                            )
+                        }
+                    }
+                    Text("每位角色可在这个总字数内连发多条短消息。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("连续三次无人想接话才会提前结束；剩余 3 条时会自然收束。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("允许主动聊天")
+                        Text(
+                            if (conversation.type == ConversationType.GROUP) "到时间后由群成员决定是否开启话题" else "到时间后由对方决定是否来找你",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                    Switch(proactive, { proactive = it })
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(hours, { hours = it.filter(Char::isDigit) }, Modifier.weight(1f), label = { Text("最短/小时") })
+                    if (conversation.type == ConversationType.GROUP) {
+                        OutlinedTextField(budget, { budget = it.filter(Char::isDigit) }, Modifier.weight(1f), label = { Text("上限/条") })
+                    }
+                }
+                Text("需同时开启总设置中的主动聊天；最短间隔不少于 2 小时。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                onSave(
+                    conversation.copy(
+                        title = title.trim().ifBlank { conversation.title },
+                        backgroundKey = "chat-background-$backgroundIndex",
+                        proactiveEnabled = proactive,
+                        minimumSilenceMinutes = (hours.toIntOrNull() ?: 2).coerceAtLeast(2) * 60,
+                        maxAutonomousMessages = (budget.toIntOrNull() ?: 10).coerceIn(1, 20),
+                    ),
+                    if (conversation.type == ConversationType.GROUP) memberIds.toList() else initialMemberIds,
+                    memberIds.associateWith { agentId ->
+                        replyLimitTexts[agentId]?.toIntOrNull() ?: DEFAULT_GROUP_REPLY_CHARACTERS
+                    },
+                )
+            }, enabled = conversation.type != ConversationType.GROUP || memberIds.isNotEmpty()) { Text("保存") }
+        },
+        dismissButton = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (onDisband != null) {
+                    TextButton(onClick = onDisband) { Text("解散群聊", color = MaterialTheme.colorScheme.error) }
+                }
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
+        },
+    )
+}
+
+private fun chatBackground(key: String): Int = when (key.hashCode().absoluteValue % 4) {
+    0 -> R.drawable.wujian_chat_01_dawn
+    1 -> R.drawable.wujian_chat_02_day
+    2 -> R.drawable.wujian_chat_03_dusk
+    else -> R.drawable.wujian_chat_04_night
+}

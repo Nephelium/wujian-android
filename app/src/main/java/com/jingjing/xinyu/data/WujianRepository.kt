@@ -1,0 +1,646 @@
+package com.jingjing.xinyu.data
+
+import androidx.room.withTransaction
+import com.jingjing.xinyu.data.local.AttachmentEntity
+import com.jingjing.xinyu.data.local.AiActionLogEntity
+import com.jingjing.xinyu.data.local.ConversationMemberEntity
+import com.jingjing.xinyu.data.local.WujianDatabase
+import com.jingjing.xinyu.data.local.toDomain
+import com.jingjing.xinyu.data.local.toEntity
+import com.jingjing.xinyu.data.local.toConversationDomain
+import com.jingjing.xinyu.data.settings.AppSettings
+import com.jingjing.xinyu.domain.chat.AgentProfile
+import com.jingjing.xinyu.domain.chat.AgentRole
+import com.jingjing.xinyu.domain.chat.AutonomousSession
+import com.jingjing.xinyu.domain.chat.Conversation
+import com.jingjing.xinyu.domain.chat.ConversationMemoryRecall
+import com.jingjing.xinyu.domain.chat.ConversationMessage
+import com.jingjing.xinyu.domain.chat.ConversationType
+import com.jingjing.xinyu.domain.chat.PRIMARY_AGENT_ID
+import com.jingjing.xinyu.domain.chat.PRIMARY_CONVERSATION_ID
+import com.jingjing.xinyu.domain.chat.SenderKind
+import com.jingjing.xinyu.domain.model.CalendarItem
+import com.jingjing.xinyu.domain.model.AgentMemory
+import com.jingjing.xinyu.domain.model.AiActionRecord
+import com.jingjing.xinyu.domain.model.ChatMessage
+import com.jingjing.xinyu.domain.model.DailyState
+import com.jingjing.xinyu.domain.model.Entry
+import com.jingjing.xinyu.domain.model.EntryKind
+import com.jingjing.xinyu.domain.model.MessageStatus
+import com.jingjing.xinyu.domain.model.RichDocument
+import com.jingjing.xinyu.domain.model.RichDocumentCodec
+import com.jingjing.xinyu.domain.model.localImagePaths
+import com.jingjing.xinyu.domain.model.Speaker
+import com.jingjing.xinyu.domain.time.logicalDate
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.util.UUID
+
+class WujianRepository(val database: WujianDatabase) {
+    private val entryDao = database.entryDao()
+    private val stateDao = database.dailyStateDao()
+    private val calendarDao = database.calendarItemDao()
+    private val chatDao = database.chatMessageDao()
+    private val attachmentDao = database.attachmentDao()
+    private val actionDao = database.aiActionLogDao()
+    private val agentDao = database.agentDao()
+    private val memoryDao = database.agentMemoryDao()
+    private val conversationDao = database.conversationDao()
+    private val memberDao = database.conversationMemberDao()
+    private val sessionDao = database.autonomousSessionDao()
+
+    val entries: Flow<List<Entry>> = entryDao.observeAll().map { values -> values.map { it.toDomain() } }
+    val dailyStates: Flow<List<DailyState>> = stateDao.observeAll().map { values -> values.map { it.toDomain() } }
+    val calendarItems: Flow<List<CalendarItem>> = calendarDao.observeAll().map { values -> values.map { it.toDomain() } }
+    val chatMessages: Flow<List<ChatMessage>> = chatDao.observeByConversation(PRIMARY_CONVERSATION_ID)
+        .map { values -> values.map { it.toDomain() } }
+    val aiActions: Flow<List<AiActionRecord>> = actionDao.observeAll().map { values -> values.map { it.toDomain() } }
+    val agents: Flow<List<AgentProfile>> = agentDao.observeAll().map { values -> values.map { it.toDomain() } }
+    val conversations: Flow<List<Conversation>> = conversationDao.observeAll().map { values -> values.map { it.toDomain() } }
+    val unreadChatCount: Flow<Int> = chatDao.observeUnreadCount()
+    val unreadMentionCount: Flow<Int> = chatDao.observeUnreadMentionCount()
+
+    fun observeEntry(id: String): Flow<Entry?> = entryDao.observeById(id).map { it?.toDomain() }
+    fun observeEntriesForDate(date: LocalDate): Flow<List<Entry>> =
+        entryDao.observeByDate(date.toString()).map { values -> values.map { it.toDomain() } }
+
+    suspend fun getEntry(id: String): Entry? = entryDao.getById(id)?.toDomain()
+
+    suspend fun entryCount(): Int = entryDao.count()
+
+    suspend fun getNextCalendarItem(now: LocalDateTime): CalendarItem? = calendarDao.getAll()
+        .asSequence()
+        .map { it.toDomain() }
+        .filter { !it.isCompleted && !it.startsAt.isBefore(now) }
+        .minByOrNull { it.startsAt }
+
+    suspend fun getAiJournalDraft(date: LocalDate): Entry? = entryDao.getAiJournalDraft(date.toString())?.toDomain()
+    suspend fun getDailyState(date: LocalDate): DailyState? = stateDao.getByDate(date.toString())?.toDomain()
+
+    suspend fun seedShowcaseIfMissing() {
+        if (entryDao.getById(DemoContent.showcaseEntry.id) != null) return
+        entryDao.upsert(DemoContent.showcaseEntry.toEntity())
+    }
+
+    suspend fun ensurePrimarySocialGraph(settings: AppSettings) {
+        val now = LocalDateTime.now()
+        database.withTransaction {
+            val existingAgent = agentDao.getById(PRIMARY_AGENT_ID)?.toDomain()
+            agentDao.upsert(
+                AgentProfile(
+                    id = PRIMARY_AGENT_ID,
+                    name = settings.companionName.ifBlank { "秋叶" },
+                    avatarPath = settings.companionAvatarPath,
+                    provider = settings.provider,
+                    baseUrl = settings.baseUrl,
+                    model = settings.model,
+                    personaPrompt = settings.systemPrompt,
+                    role = AgentRole.PRIMARY,
+                    enabled = true,
+                    createdAt = existingAgent?.createdAt ?: now,
+                    updatedAt = now,
+                ).toEntity(),
+            )
+            val existingConversation = conversationDao.getById(PRIMARY_CONVERSATION_ID)?.toDomain()
+            val latestMessageAt = chatDao.getRecent(PRIMARY_CONVERSATION_ID, 1)
+                .firstOrNull()
+                ?.createdAt
+                ?.let(LocalDateTime::parse)
+            conversationDao.upsert(
+                (existingConversation ?: Conversation(
+                    id = PRIMARY_CONVERSATION_ID,
+                    type = ConversationType.DIRECT,
+                    title = settings.companionName.ifBlank { "秋叶" },
+                    backgroundKey = "chat-night-01",
+                    proactiveEnabled = false,
+                    minimumSilenceMinutes = settings.proactiveMinimumIntervalMinutes.coerceAtLeast(120),
+                    maxAutonomousMessages = settings.proactiveMaxMessages.coerceIn(1, 20),
+                    lastActivityAt = latestMessageAt ?: now,
+                    nextProactiveAt = now.plusYears(10),
+                    createdAt = now,
+                    isPinned = true,
+                )).copy(
+                    title = settings.companionName.ifBlank { "秋叶" },
+                    lastActivityAt = maxOf(existingConversation?.lastActivityAt ?: now, latestMessageAt ?: now),
+                    isPinned = true,
+                ).toEntity(),
+            )
+            memberDao.upsert(
+                ConversationMemberEntity(
+                    conversationId = PRIMARY_CONVERSATION_ID,
+                    agentId = PRIMARY_AGENT_ID,
+                    sortOrder = 0,
+                    joinedAt = existingAgent?.createdAt?.toString() ?: now.toString(),
+                ),
+            )
+        }
+    }
+
+    suspend fun seedIfEmpty() {
+        if (entryDao.count() > 0) return
+        database.withTransaction {
+            DemoContent.entries.forEach { entry ->
+                val document = RichDocument.fromPlainText(entry.plainText)
+                entryDao.upsert(
+                    entry.copy(documentJson = RichDocumentCodec.encode(document)).toEntity(),
+                )
+            }
+            stateDao.upsert(DemoContent.todayState.toEntity())
+            calendarDao.upsert(DemoContent.nextEvent.toEntity())
+            val now = LocalDateTime.now()
+            chatDao.upsert(
+                ChatMessage(
+                    id = "welcome-companion",
+                    speaker = Speaker.COMPANION,
+                    text = "晚上好，井井。你可以把今天的感受告诉我，也可以让我帮你整理记录。",
+                    createdAt = now.minusMinutes(2),
+                ).toEntity(),
+            )
+        }
+    }
+
+    suspend fun saveQuickNote(text: String): Entry {
+        val now = LocalDateTime.now()
+        val document = RichDocument.fromPlainText(text.trim())
+        val entry = Entry(
+            id = UUID.randomUUID().toString(),
+            kind = EntryKind.NOTE,
+            title = text.trim().lineSequence().firstOrNull()?.take(28).orEmpty().ifBlank { "此刻" },
+            plainText = document.plainText(),
+            documentJson = RichDocumentCodec.encode(document),
+            logicalDate = logicalDate(now),
+            updatedAt = now,
+            tags = listOf("随手记"),
+        )
+        entryDao.upsert(entry.toEntity())
+        return entry
+    }
+
+    suspend fun saveEntry(
+        id: String?,
+        kind: EntryKind,
+        title: String,
+        document: RichDocument,
+        isAiDraft: Boolean = false,
+    ): Entry {
+        val now = LocalDateTime.now()
+        val old = id?.let { entryDao.getById(it)?.toDomain() }
+        val attachments = document.localImagePaths()
+        val entry = Entry(
+            id = old?.id ?: UUID.randomUUID().toString(),
+            kind = kind,
+            title = title.trim().ifBlank { "未命名记录" },
+            plainText = document.plainText(),
+            documentJson = RichDocumentCodec.encode(document),
+            logicalDate = old?.logicalDate ?: logicalDate(now),
+            updatedAt = now,
+            tags = old?.tags.orEmpty(),
+            revision = (old?.revision ?: -1) + 1,
+            isAiDraft = isAiDraft,
+            attachmentPaths = attachments,
+        )
+        database.withTransaction {
+            entryDao.upsert(entry.toEntity())
+            attachmentDao.deleteForOwner("ENTRY", entry.id)
+            attachments.forEachIndexed { index, path ->
+                attachmentDao.upsert(
+                    AttachmentEntity(
+                        id = UUID.randomUUID().toString(),
+                        ownerType = "ENTRY",
+                        ownerId = entry.id,
+                        localPath = path,
+                        mimeType = "image/*",
+                        displayName = path.substringAfterLast('/').substringAfterLast('\\'),
+                        createdAt = now.toString(),
+                        sortOrder = index,
+                    ),
+                )
+            }
+        }
+        return entry
+    }
+
+    suspend fun saveJournalDraftForDate(date: LocalDate, title: String, text: String): Entry {
+        val now = LocalDateTime.now()
+        val document = RichDocument.fromPlainText(text)
+        val entry = Entry(
+            id = UUID.randomUUID().toString(),
+            kind = EntryKind.JOURNAL,
+            title = title.trim().ifBlank { "${date} · AI 日记草稿" },
+            plainText = document.plainText(),
+            documentJson = RichDocumentCodec.encode(document),
+            logicalDate = date,
+            updatedAt = now,
+            tags = listOf("AI 草稿"),
+            isAiDraft = true,
+        )
+        entryDao.upsert(entry.toEntity())
+        return entry
+    }
+
+    suspend fun saveDailyState(value: DailyState) = stateDao.upsert(value.toEntity())
+    suspend fun deleteDailyState(date: LocalDate) = stateDao.deleteByDate(date.toString())
+
+    suspend fun saveCalendarItem(value: CalendarItem) = calendarDao.upsert(value.toEntity())
+
+    suspend fun saveCalendarItems(values: List<CalendarItem>) = database.withTransaction {
+        calendarDao.upsertAll(values.map { it.toEntity() })
+    }
+
+    suspend fun getCalendarItem(id: String): CalendarItem? = calendarDao.getById(id)?.toDomain()
+
+    fun observeAgentMemories(agentId: String): Flow<List<AgentMemory>> =
+        memoryDao.observeForAgent(agentId).map { values -> values.map { it.toDomain() } }
+
+    suspend fun getAgentMemories(agentId: String): List<AgentMemory> =
+        memoryDao.getForAgent(agentId).map { it.toDomain() }
+
+    suspend fun getAgentMemory(id: String): AgentMemory? = memoryDao.getById(id)?.toDomain()
+
+    suspend fun saveAgentMemory(value: AgentMemory): AgentMemory {
+        require(agentDao.getById(value.agentId) != null) { "角色不存在" }
+        val normalized = value.copy(
+            content = value.content.trim(),
+            importance = value.importance.coerceIn(1, 5),
+        )
+        memoryDao.upsert(normalized.toEntity())
+        return requireNotNull(memoryDao.getById(normalized.id)) { "记忆保存后回读失败" }.toDomain()
+    }
+
+    suspend fun deleteAgentMemory(id: String) = memoryDao.deleteById(id)
+
+    suspend fun agentMemoryContext(agentId: String, maxCharacters: Int = 16_000): String {
+        val content = buildString {
+            memoryDao.getForAgent(agentId).forEach { memory ->
+                appendLine(
+                    "id=${memory.id} category=${memory.category} importance=${memory.importance} " +
+                        "createdAt=${memory.createdAt} updatedAt=${memory.updatedAt}\n${memory.content}",
+                )
+            }
+        }
+        return if (content.length <= maxCharacters) content else content.take(maxCharacters)
+    }
+
+    suspend fun deleteEntry(id: String) = database.withTransaction {
+        attachmentDao.deleteForOwner("ENTRY", id)
+        entryDao.deleteById(id)
+    }
+
+    suspend fun deleteCalendarItem(id: String) = calendarDao.deleteById(id)
+
+    suspend fun saveChatMessage(value: ChatMessage) {
+        chatDao.upsert(value.toEntity())
+        val now = LocalDateTime.now().toString()
+        value.attachmentPaths.forEachIndexed { index, path ->
+            attachmentDao.upsert(
+                AttachmentEntity(
+                    id = UUID.randomUUID().toString(),
+                    ownerType = "CHAT",
+                    ownerId = value.id,
+                    localPath = path,
+                    mimeType = "image/*",
+                    displayName = path.substringAfterLast('/').substringAfterLast('\\'),
+                    createdAt = now,
+                    sortOrder = index,
+                ),
+            )
+        }
+    }
+
+    fun observeConversationMessages(conversationId: String): Flow<List<ConversationMessage>> =
+        chatDao.observeByConversation(conversationId)
+            .map { values -> values.map { it.toConversationDomain() } }
+
+    fun observeConversationMemberIds(conversationId: String): Flow<List<String>> =
+        memberDao.observeForConversation(conversationId).map { values -> values.map { it.agentId } }
+
+    suspend fun getAgent(id: String): AgentProfile? = agentDao.getById(id)?.toDomain()
+
+    suspend fun getAllAgents(): List<AgentProfile> = agentDao.getAll().map { it.toDomain() }
+
+    suspend fun getConversation(id: String): Conversation? = conversationDao.getById(id)?.toDomain()
+
+    suspend fun getAllConversations(): List<Conversation> = conversationDao.getAll().map { it.toDomain() }
+
+    suspend fun getConversationAgents(conversationId: String): List<AgentProfile> {
+        val agentsById = agentDao.getAll().associateBy { it.id }
+        return memberDao.getForConversation(conversationId)
+            .mapNotNull { member -> agentsById[member.agentId]?.toDomain() }
+    }
+
+    suspend fun saveAgent(value: AgentProfile) {
+        require(value.id != PRIMARY_AGENT_ID || value.role == AgentRole.PRIMARY) { "秋叶的主角色身份不能更改" }
+        require(value.id == PRIMARY_AGENT_ID || value.role != AgentRole.PRIMARY) { "只能有一个主角色" }
+        database.withTransaction {
+            agentDao.upsert(value.toEntity())
+            if (value.id != PRIMARY_AGENT_ID) {
+                val directId = "conversation-direct-${value.id}"
+                conversationDao.getById(directId)?.let { direct ->
+                    conversationDao.upsert(direct.copy(title = value.name))
+                }
+            }
+        }
+    }
+
+    suspend fun createAgent(
+        name: String,
+        avatarPath: String,
+        provider: com.jingjing.xinyu.data.settings.AiProvider,
+        baseUrl: String,
+        model: String,
+        personaPrompt: String,
+    ): AgentProfile {
+        val now = LocalDateTime.now()
+        val agent = AgentProfile(
+            id = "agent-${UUID.randomUUID()}",
+            name = name.trim().ifBlank { "未命名角色" },
+            avatarPath = avatarPath,
+            provider = provider,
+            baseUrl = baseUrl,
+            model = model,
+            personaPrompt = personaPrompt.trim(),
+            role = AgentRole.STANDARD,
+            enabled = true,
+            createdAt = now,
+            updatedAt = now,
+        )
+        val conversation = Conversation(
+            id = "conversation-direct-${agent.id}",
+            type = ConversationType.DIRECT,
+            title = agent.name,
+            backgroundKey = "chat-mist-01",
+            proactiveEnabled = false,
+            minimumSilenceMinutes = 120,
+            maxAutonomousMessages = 10,
+            lastActivityAt = now,
+            nextProactiveAt = now.plusYears(10),
+            createdAt = now,
+        )
+        database.withTransaction {
+            agentDao.upsert(agent.toEntity())
+            conversationDao.upsert(conversation.toEntity())
+            memberDao.upsert(ConversationMemberEntity(conversation.id, agent.id, 0, now.toString()))
+        }
+        return agent
+    }
+
+    suspend fun saveConversation(value: Conversation, memberIds: List<String>) {
+        require(value.id != PRIMARY_CONVERSATION_ID || memberIds == listOf(PRIMARY_AGENT_ID)) {
+            "秋叶主私聊的成员不能更改"
+        }
+        require(memberIds.isNotEmpty()) { "会话至少需要一个角色" }
+        val now = LocalDateTime.now().toString()
+        database.withTransaction {
+            conversationDao.upsert(value.toEntity())
+            memberDao.deleteForConversation(value.id)
+            memberIds.distinct().forEachIndexed { index, agentId ->
+                require(agentDao.getById(agentId) != null) { "角色不存在：$agentId" }
+                memberDao.upsert(ConversationMemberEntity(value.id, agentId, index, now))
+            }
+        }
+    }
+
+    suspend fun deleteConversation(conversationId: String) {
+        require(conversationId != PRIMARY_CONVERSATION_ID) { "秋叶主私聊不能删除" }
+        database.withTransaction {
+            deleteConversationData(conversationId)
+        }
+    }
+
+    suspend fun deleteStandardAgent(agentId: String) {
+        require(agentId != PRIMARY_AGENT_ID) { "秋叶不能删除" }
+        database.withTransaction {
+            val agent = requireNotNull(agentDao.getById(agentId)) { "角色不存在" }
+            require(agent.role != AgentRole.PRIMARY.name) { "主角色不能删除" }
+            val memberships = memberDao.getForAgent(agentId)
+            memberships.forEach { membership ->
+                val conversation = conversationDao.getById(membership.conversationId) ?: return@forEach
+                val remainingMembers = memberDao.getForConversation(conversation.id).filterNot { it.agentId == agentId }
+                when {
+                    conversation.type == ConversationType.DIRECT.name -> deleteConversationData(conversation.id)
+                    remainingMembers.isEmpty() -> deleteConversationData(conversation.id)
+                    else -> memberDao.deleteForAgentInConversation(conversation.id, agentId)
+                }
+            }
+            memberDao.deleteForAgent(agentId)
+            memoryDao.deleteForAgent(agentId)
+            agentDao.deleteStandardById(agentId)
+        }
+    }
+
+    private suspend fun deleteConversationData(conversationId: String) {
+        chatDao.getByConversation(conversationId).forEach { message ->
+            attachmentDao.deleteForOwner("CHAT", message.id)
+        }
+        chatDao.deleteByConversation(conversationId)
+        sessionDao.deleteByConversation(conversationId)
+        memberDao.deleteForConversation(conversationId)
+        conversationDao.deleteNonPrimaryById(conversationId)
+    }
+
+    suspend fun createGroup(
+        title: String,
+        memberIds: List<String>,
+        backgroundKey: String,
+        proactiveEnabled: Boolean,
+        minimumSilenceMinutes: Int,
+        maxAutonomousMessages: Int,
+    ): Conversation {
+        val now = LocalDateTime.now()
+        val conversation = Conversation(
+            id = "conversation-group-${UUID.randomUUID()}",
+            type = ConversationType.GROUP,
+            title = title.trim().ifBlank { "新的群聊" },
+            backgroundKey = backgroundKey,
+            proactiveEnabled = proactiveEnabled,
+            minimumSilenceMinutes = minimumSilenceMinutes.coerceAtLeast(120),
+            maxAutonomousMessages = maxAutonomousMessages.coerceIn(1, 20),
+            lastActivityAt = now,
+            nextProactiveAt = now.plusMinutes(minimumSilenceMinutes.coerceAtLeast(120).toLong()),
+            createdAt = now,
+        )
+        saveConversation(conversation, memberIds)
+        return conversation
+    }
+
+    suspend fun saveConversationMessage(value: ConversationMessage) {
+        require(conversationDao.getById(value.conversationId) != null) { "会话不存在" }
+        if (value.senderKind == SenderKind.AGENT) {
+            require(value.senderId != null && agentDao.getById(value.senderId) != null) { "发送角色不存在" }
+            require(memberDao.getForConversation(value.conversationId).any { it.agentId == value.senderId }) {
+                "角色不在当前会话中"
+            }
+        }
+        database.withTransaction {
+            chatDao.upsert(value.toEntity())
+            conversationDao.getById(value.conversationId)?.let { current ->
+                val next = value.createdAt
+                    .plusMinutes(current.minimumSilenceMinutes.coerceAtLeast(120).toLong())
+                    .toString()
+                conversationDao.updateActivity(current.id, value.createdAt.toString(), next)
+            }
+            val now = value.createdAt.toString()
+            value.attachmentPaths.forEachIndexed { index, path ->
+                attachmentDao.upsert(
+                    AttachmentEntity(
+                        id = UUID.randomUUID().toString(),
+                        ownerType = "CHAT",
+                        ownerId = value.id,
+                        localPath = path,
+                        mimeType = "image/*",
+                        displayName = path.substringAfterLast('/').substringAfterLast('\\'),
+                        createdAt = now,
+                        sortOrder = index,
+                    ),
+                )
+            }
+        }
+    }
+
+    suspend fun getConversationHistory(conversationId: String, limit: Int = 180): List<ConversationMessage> =
+        chatDao.getRecent(conversationId, limit)
+            .asReversed()
+            .map { it.toConversationDomain() }
+
+    suspend fun markConversationRead(conversationId: String) =
+        chatDao.markConversationRead(conversationId, LocalDateTime.now().toString())
+
+    suspend fun getProactiveCandidates(now: LocalDateTime): List<Conversation> =
+        conversationDao.getProactiveCandidates(now.toString()).map { it.toDomain() }
+
+    suspend fun scheduleNextProactive(conversationId: String, nextAt: LocalDateTime) =
+        conversationDao.updateNextProactiveAt(conversationId, nextAt.toString())
+
+    suspend fun getRunningSession(conversationId: String): AutonomousSession? =
+        sessionDao.getRunningForConversation(conversationId)?.toDomain()
+
+    suspend fun saveAutonomousSession(value: AutonomousSession) = sessionDao.upsert(value.toEntity())
+
+    suspend fun qiuyeCrossConversationContext(
+        maxCharacters: Int = 18_000,
+        excludeConversationId: String? = null,
+    ): String {
+        val conversationIds = memberDao.getForAgent(PRIMARY_AGENT_ID).map { it.conversationId }.toSet()
+        val conversations = conversationDao.getAll().associateBy { it.id }
+        val agents = agentDao.getAll().associateBy { it.id }
+        val content = buildString {
+            conversationIds.forEach { conversationId ->
+                if (conversationId == excludeConversationId) return@forEach
+                val conversation = conversations[conversationId] ?: return@forEach
+                appendLine("[${conversation.title}]")
+                chatDao.getRecent(conversationId, 12).asReversed().forEach { message ->
+                    val speaker = when (message.senderKind) {
+                        SenderKind.USER.name -> "井井"
+                        SenderKind.AGENT.name -> message.agentId?.let { agents[it]?.name } ?: "角色"
+                        else -> "系统"
+                    }
+                    appendLine("$speaker：${message.text}")
+                }
+            }
+        }
+        return if (content.length <= maxCharacters) content else content.takeLast(maxCharacters)
+    }
+
+    suspend fun recallAgentConversationContext(
+        agentId: String,
+        query: String,
+        currentConversationId: String,
+        userName: String,
+        maxCharacters: Int = 36_000,
+        maxWindows: Int = 10,
+        contextRadius: Int = 5,
+    ): String {
+        if (query.isBlank() || maxCharacters <= 0) return ""
+        val allowedConversationIds = memberDao.getForAgent(agentId)
+            .map { it.conversationId }
+            .toSet()
+        if (allowedConversationIds.isEmpty()) return ""
+        val allMessages = chatDao.getAll()
+            .filter { it.conversationId in allowedConversationIds }
+            .map { it.toConversationDomain() }
+        val recentIds = chatDao.getRecent(currentConversationId, 180).map { it.id }.toSet()
+        val windows = ConversationMemoryRecall.selectWindows(
+            messages = allMessages,
+            query = query,
+            excludedMessageIds = recentIds,
+            radius = contextRadius.coerceIn(2, 12),
+            maxWindows = maxWindows,
+        )
+        if (windows.isEmpty()) return ""
+        val conversations = conversationDao.getAll().associateBy { it.id }
+        val agents = agentDao.getAll().associateBy { it.id }
+        return buildString {
+            windows.forEachIndexed { index, window ->
+                if (length >= maxCharacters) return@forEachIndexed
+                val block = buildString {
+                    val title = conversations[window.conversationId]?.title ?: "会话"
+                    appendLine("[历史相关片段 ${index + 1} · $title]")
+                    window.messages.forEach { message ->
+                        val speaker = when (message.senderKind) {
+                            SenderKind.USER -> userName
+                            SenderKind.AGENT -> message.senderId?.let { agents[it]?.name } ?: "角色"
+                            SenderKind.SYSTEM -> "App"
+                        }
+                        appendLine("${message.createdAt} $speaker：${message.text}")
+                    }
+                }
+                val remaining = maxCharacters - length
+                append(block.take(remaining))
+            }
+        }
+    }
+
+    suspend fun journalConversationContextForDate(date: LocalDate, maxCharacters: Int = 30_000): String {
+        val conversationIds = memberDao.getForAgent(PRIMARY_AGENT_ID).map { it.conversationId }.toSet()
+        val conversations = conversationDao.getAll().associateBy { it.id }
+        val agents = agentDao.getAll().associateBy { it.id }
+        val content = buildString {
+            conversationIds.forEach { conversationId ->
+                val eligible = chatDao.getByConversation(conversationId).filter { entity ->
+                    runCatching { LocalDateTime.parse(entity.createdAt).toLocalDate() == date }.getOrDefault(false) &&
+                        when (entity.senderKind) {
+                            SenderKind.USER.name -> true
+                            SenderKind.AGENT.name -> entity.userParticipated
+                            else -> false
+                        }
+                }
+                if (eligible.isEmpty()) return@forEach
+                appendLine("[${conversations[conversationId]?.title ?: "会话"}]")
+                eligible.forEach { message ->
+                    val speaker = if (message.senderKind == SenderKind.USER.name) "井井"
+                    else message.agentId?.let { agents[it]?.name } ?: "角色"
+                    appendLine("$speaker：${message.text}")
+                }
+            }
+        }
+        return if (content.length <= maxCharacters) content else content.takeLast(maxCharacters)
+    }
+
+    suspend fun markChatMessage(id: String, status: MessageStatus, replacementText: String? = null) {
+        val current = chatDao.getAll().firstOrNull { it.id == id } ?: return
+        chatDao.upsert(current.copy(status = status.name, text = replacementText ?: current.text))
+    }
+
+    suspend fun getChatHistory(): List<ChatMessage> = chatDao.getByConversation(PRIMARY_CONVERSATION_ID).map { it.toDomain() }
+
+    suspend fun saveActionLog(value: AiActionLogEntity) = actionDao.upsert(value)
+
+    suspend fun getActionLog(id: String): AiActionLogEntity? = actionDao.getById(id)
+
+    suspend fun contextForAi(maxCharacters: Int = 24_000): String {
+        val entries = entryDao.getAll()
+        val states = stateDao.getAll()
+        val events = calendarDao.getAll()
+        val content = buildString {
+            appendLine("[记录]")
+            entries.forEach { appendLine("id=${it.id} rev=${it.revision} date=${it.logicalDate} kind=${it.kind} title=${it.title}\n${it.plainText}") }
+            appendLine("[每日状态]")
+            states.forEach { appendLine("date=${it.date} mood=${it.mood} energy=${it.energy} stress=${it.stress} social=${it.social} note=${it.note}") }
+            appendLine("[日历]")
+            events.forEach { appendLine("id=${it.id} startsAt=${it.startsAt} title=${it.title} completed=${it.isCompleted}") }
+        }
+        return if (content.length <= maxCharacters) content else content.takeLast(maxCharacters)
+    }
+}

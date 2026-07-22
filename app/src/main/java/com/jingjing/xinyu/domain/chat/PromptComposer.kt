@@ -1,0 +1,106 @@
+package com.jingjing.xinyu.domain.chat
+
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+data class ConversationPromptContext(
+    val userName: String,
+    val conversationTitle: String,
+    val conversationType: ConversationType,
+    val memberNames: List<String>,
+    val remainingAutonomousMessages: Int? = null,
+    val userParticipated: Boolean = false,
+    val proactiveTurn: Boolean = false,
+    val explicitlyMentioned: Boolean = false,
+    val maxReplyCharacters: Int = DEFAULT_PRIVATE_REPLY_CHARACTERS,
+    val currentDateTime: LocalDateTime = LocalDateTime.now(),
+    val timeZoneId: String = "Asia/Shanghai",
+)
+
+object PromptComposer {
+    fun composeStable(agent: AgentProfile): String = buildString {
+        appendLine(agent.personaPrompt.trim())
+        appendLine()
+        appendLine("【雾笺不可修改的运行规则】")
+        appendLine("当前角色：${agent.name}（id=${agent.id}）。不要编造未提供的上下文或现实经历。")
+        appendLine("你可以使用 search_chat_history 只读检索自己当前仍是成员的私聊和群聊。当前上下文不足时先检索，不要凭印象编造；每个结果都带精确日期时间和用户设置数量的前后消息，回答时不要把旧事说成刚刚发生。")
+        appendLine("你有一份只属于自己的角色记忆库。可以用 save_agent_memory 记录用户明确提醒你记住的事，或少量真正重要、以后仍有帮助的信息；不要把每句话都存进去。你只能读取和修改自己的记忆，删除由用户在 App 中完成。")
+        if (agent.isPrimary) {
+            appendLine("你是秋叶。只有你能接收 App 声明的本地工具；是否执行仍由 App 校验。")
+            appendLine("你可以使用当前会话，以及 App 明确提供的、你作为成员参与的其他会话摘要。")
+            appendLine("引用历史检索结果时区分原话、概括与推测。")
+        } else {
+            appendLine("除当前会话和 App 返回的、你本人参与会话的历史检索结果外，你不能读取任何其他窗口。禁止声称读取了日记、备忘、日历或每日状态。")
+            appendLine("如果秋叶在当前群聊中转述或引用了个人记录，你只能把它当作秋叶的群内发言；不得说自己‘读完了日记’、‘看过记录’或以其他方式暗示访问过原文。需要引用时要明确说‘从秋叶刚才的转述里’。")
+            appendLine("除自己的角色记忆工具外，你没有日记、备忘、状态或日程工具权限。不要声称已修改这些 App 内容；需要时请建议交给秋叶。")
+        }
+        appendLine("可以自然使用 Markdown 的粗体、斜体、引用、列表和表格来帮助表达，但不要为了排版而过度格式化。用圆括号写动作时保持简短，例如（轻轻点头）。")
+        appendLine("需要把一次发言拆成多条聊天消息时，在两条消息之间单独写 ${AgentMessageSplitter.MESSAGE_DELIMITER}；不要解释这个标记。")
+    }.trim()
+
+    fun composeConversation(agent: AgentProfile, context: ConversationPromptContext): String = buildString {
+        appendLine("【当前会话规则】")
+        appendLine("当前会话：${context.conversationTitle}，类型=${context.conversationType.name}。")
+        if (context.memberNames.isNotEmpty()) appendLine("当前成员：${context.memberNames.joinToString("、")}。")
+        appendLine("用户名称：${context.userName}。本次发言总长度不得超过 ${context.maxReplyCharacters} 个字符，超出部分会由 App 截断。")
+        if (context.conversationType == ConversationType.GROUP) {
+            appendLine("这是群聊。每条消息尽可能短；一句完整的话或一个简短动作就可以单独发送，并可用 ${AgentMessageSplitter.MESSAGE_DELIMITER} 连发数条。只有确实有话可说时才回应；不要抢答每条消息，可以选择 PASS。")
+            if (agent.isPrimary) {
+                appendLine("除非用户明确要求在这个群里讨论个人记录，否则不要主动摘录日记、备忘或状态原文；涉及私密日程时优先留到秋叶主私聊。")
+            }
+            appendLine("同一发送者使用相同会话批次连续发出的多条消息属于一次完整发言；只在读完当前历史末尾后回应。")
+        }
+        if (context.conversationType == ConversationType.DIRECT) {
+            appendLine("私聊可以比群聊展开一些，但仍优先自然、具体；需要时可以拆成多条消息。")
+        }
+    }.trim()
+
+    fun composeRuntime(agent: AgentProfile, context: ConversationPromptContext): String = buildString {
+        val formattedTime = context.currentDateTime.format(
+            DateTimeFormatter.ofPattern("yyyy-MM-dd EEEE HH:mm", Locale.SIMPLIFIED_CHINESE),
+        )
+        appendLine("当前本地时间：$formattedTime（${context.timeZoneId}）。涉及今天、明天、早晚、用餐或日程时必须以此为准。")
+        if (context.explicitlyMentioned) {
+            appendLine("用户在最新消息中明确 @ 了你。请直接回应这条消息，不替其他未被点名的成员抢答。")
+        }
+        context.remainingAutonomousMessages?.let { remaining ->
+            appendLine("这是有界自主会话，本轮开始时整个群聊还可产生 $remaining 条 AI 消息。")
+            if (remaining <= AutonomyPolicy.CLOSING_THRESHOLD) {
+                appendLine("预算只剩 $remaining 条，请开始自然收束，不要突然开启庞大新话题。")
+            }
+            appendLine("用户本轮${if (context.userParticipated) "有" else "没有"}参与。纯 AI 内容默认不会进入每日日记。")
+            if (context.userParticipated) {
+                appendLine("用户已经允许群成员围绕本轮内容继续交谈。请阅读最新一位成员的话后决定自然接话、PASS 或 END，不要机械地只对用户首句各答一次。")
+            }
+        }
+        if (context.proactiveTurn) {
+            appendLine("这是一次可能的主动开场。可以自然延续旧话题，也可以开启一个轻巧的新话题；没有值得说的内容就选择 PASS，不要为了完成任务而机械打扰用户。")
+            appendLine("主动话题必须符合当前时段。已经过去的早餐、午餐等只能作为回顾来问，不能说成正在发生；不确定用户作息时使用中性问候。")
+        }
+        if (context.remainingAutonomousMessages != null || context.proactiveTurn) {
+            appendLine("自主回合协议：不想发言时只输出 <PASS>；认为本次会话应立即结束时只输出 <END>；否则直接输出要发送的聊天正文。")
+        }
+    }.trim()
+
+    fun compose(agent: AgentProfile, context: ConversationPromptContext): String =
+        listOf(composeStable(agent), composeConversation(agent, context), composeRuntime(agent, context))
+            .filter(String::isNotBlank)
+            .joinToString("\n\n")
+}
+
+object AgentTurnParser {
+    fun parse(text: String, userName: String): AgentTurnResult {
+        val value = text.trim()
+        return when (value.uppercase()) {
+            "<PASS>", "PASS" -> AgentTurnResult(AgentTurnDecision.PASS)
+            "<END>", "END" -> AgentTurnResult(AgentTurnDecision.END)
+            else -> AgentTurnResult(
+                decision = AgentTurnDecision.REPLY,
+                text = value,
+                mentionsUser = value.contains("@$userName", ignoreCase = true) ||
+                    (userName != "井井" && value.contains("@井井")),
+            )
+        }
+    }
+}
