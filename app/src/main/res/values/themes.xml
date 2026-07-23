@@ -3,9 +3,13 @@
     <style name="Theme.Xinyu" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="android:windowLightStatusBar">true</item>
-        <item name="android:statusBarColor">#F4F0E7</item>
-        <item name="android:navigationBarColor">#F4F0E7</item>
+        <item name="android:statusBarColor">@color/splash_background</item>
+        <item name="android:navigationBarColor">@color/splash_background</item>
         <item name="android:windowActionModeOverlay">true</item>
+    </style>
+    <style name="Theme.Xinyu.Splash" parent="Theme.Xinyu">
+        <item name="android:windowBackground">@drawable/splash_screen</item>
+        <item name="android:windowDisablePreview">false</item>
     </style>
     <style name="Theme.Xinyu.WidgetComposer" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowIsTranslucent">true</item>

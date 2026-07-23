@@ -22,7 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -69,8 +69,10 @@ import com.jingjing.xinyu.domain.chat.ChatReplyPreferencesCodec
 import com.jingjing.xinyu.domain.chat.DEFAULT_GROUP_REPLY_CHARACTERS
 import com.jingjing.xinyu.domain.chat.Conversation
 import com.jingjing.xinyu.domain.chat.ConversationMessage
+import com.jingjing.xinyu.domain.chat.ConversationMessagePresentation
 import com.jingjing.xinyu.domain.chat.ConversationScrollAction
 import com.jingjing.xinyu.domain.chat.ConversationScrollPolicy
+import com.jingjing.xinyu.domain.chat.ConversationTimelinePolicy
 import com.jingjing.xinyu.domain.chat.ConversationType
 import com.jingjing.xinyu.domain.chat.PRIMARY_AGENT_ID
 import com.jingjing.xinyu.domain.chat.SenderKind
@@ -180,8 +182,19 @@ fun ConversationScreen(
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                items(messages, key = { it.id }) { message ->
-                    ConversationBubble(message, agentMap, conversation, settings.userName, settings.userAvatarPath)
+                itemsIndexed(messages, key = { _, message -> message.id }) { index, message ->
+                    Column {
+                        if (
+                            ConversationTimelinePolicy.shouldShowTimeSeparator(
+                                previous = messages.getOrNull(index - 1)?.createdAt,
+                                current = message.createdAt,
+                            )
+                        ) {
+                            ConversationTimeSeparator(message.createdAt)
+                            Spacer(Modifier.height(10.dp))
+                        }
+                        ConversationBubble(message, agentMap, conversation, settings.userName, settings.userAvatarPath)
+                    }
                 }
             }
             if (pendingImages.isNotEmpty()) {
@@ -284,6 +297,20 @@ fun ConversationScreen(
 }
 
 @Composable
+private fun ConversationTimeSeparator(createdAt: java.time.LocalDateTime) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        Text(
+            text = ConversationTimelinePolicy.formatTimeSeparator(createdAt),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .5f),
+        )
+    }
+}
+
+@Composable
 private fun ConversationBubble(
     message: ConversationMessage,
     agents: Map<String, AgentProfile>,
@@ -349,8 +376,13 @@ private fun ConversationBubble(
                     LocalFileImage(path, "聊天图片", Modifier.fillMaxWidth().height(210.dp).clip(RoundedCornerShape(13.dp)))
                     Spacer(Modifier.height(7.dp))
                 }
-                if (message.text.isNotBlank()) {
-                    MarkdownText(message.text)
+                val displayText = if (message.senderKind == SenderKind.AGENT) {
+                    ConversationMessagePresentation.stripContextMetadata(message.text)
+                } else {
+                    message.text
+                }
+                if (displayText.isNotBlank()) {
+                    MarkdownText(displayText)
                 }
             }
         }

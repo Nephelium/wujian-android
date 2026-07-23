@@ -81,7 +81,7 @@ object AgentMessageSplitter {
         conversationType: ConversationType,
     ): List<String> {
         val totalLimit = maxTotalCharacters.coerceIn(MIN_REPLY_CHARACTERS, MAX_REPLY_CHARACTERS)
-        val normalized = source.trim()
+        val normalized = ConversationMessagePresentation.stripContextMetadata(source)
         if (normalized.isEmpty()) return emptyList()
         val limited = if (normalized.length <= totalLimit) normalized else {
             normalized.take((totalLimit - 1).coerceAtLeast(1)).trimEnd() + "…"

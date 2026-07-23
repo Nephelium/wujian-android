@@ -24,6 +24,7 @@ class MainActivity : ComponentActivity() {
     private val launchTarget = MutableStateFlow<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        setTheme(R.style.Theme_Xinyu)
         super.onCreate(savedInstanceState)
         launchTarget.value = intent.getStringExtra(WujianWidgetProvider.EXTRA_LAUNCH_TARGET)
         enableEdgeToEdge()
