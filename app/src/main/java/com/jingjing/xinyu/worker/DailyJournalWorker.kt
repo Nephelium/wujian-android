@@ -46,6 +46,7 @@ class DailyJournalWorker(
                     ),
                 ),
                 agentNames = emptyMap(),
+                userName = settings.userName,
                 localContext = container.repository.contextForAi(maxCharacters = 55_000) +
                     "\n[当日有用户参与的会话]\n" + container.repository.journalConversationContextForDate(targetDate, 25_000),
             )

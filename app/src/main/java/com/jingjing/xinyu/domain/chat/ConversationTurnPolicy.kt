@@ -23,10 +23,12 @@ object ConversationTurnPolicy {
     fun nextRandomCandidate(
         agents: List<AgentProfile>,
         lastAgentId: String?,
+        preferredAgentIds: Set<String> = emptySet(),
         random: Random = Random.Default,
     ): AgentProfile {
         require(agents.isNotEmpty()) { "候选角色不能为空" }
         val selectable = agents.filterNot { it.id == lastAgentId }.ifEmpty { agents }
-        return selectable.random(random)
+        val preferred = selectable.filter { it.id in preferredAgentIds }
+        return preferred.ifEmpty { selectable }.random(random)
     }
 }

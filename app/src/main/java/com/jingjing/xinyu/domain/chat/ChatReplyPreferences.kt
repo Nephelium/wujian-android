@@ -83,9 +83,7 @@ object AgentMessageSplitter {
         val totalLimit = maxTotalCharacters.coerceIn(MIN_REPLY_CHARACTERS, MAX_REPLY_CHARACTERS)
         val normalized = ConversationMessagePresentation.stripContextMetadata(source)
         if (normalized.isEmpty()) return emptyList()
-        val limited = if (normalized.length <= totalLimit) normalized else {
-            normalized.take((totalLimit - 1).coerceAtLeast(1)).trimEnd() + "…"
-        }
+        val limited = truncateNaturally(normalized, totalLimit)
         val bubbleLimit = when (conversationType) {
             ConversationType.GROUP -> GROUP_BUBBLE_CHARACTERS.coerceAtMost(totalLimit)
             ConversationType.DIRECT -> PRIVATE_BUBBLE_CHARACTERS.coerceAtMost(totalLimit)
@@ -128,6 +126,18 @@ object AgentMessageSplitter {
         }
         flush()
         return result
+    }
+
+    private fun truncateNaturally(value: String, limit: Int): String {
+        if (value.length <= limit) return value
+        val candidate = value.take(limit)
+        val minimumUsefulBoundary = (limit * 0.55f).toInt()
+        val boundary = candidate.indexOfLast { it in "。！？!?；;\n" }
+        return if (boundary >= minimumUsefulBoundary) {
+            candidate.take(boundary + 1).trimEnd()
+        } else {
+            candidate.take((limit - 1).coerceAtLeast(1)).trimEnd() + "…"
+        }
     }
 }
 

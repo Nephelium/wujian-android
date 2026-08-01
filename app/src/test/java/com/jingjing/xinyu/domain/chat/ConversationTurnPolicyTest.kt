@@ -36,6 +36,18 @@ class ConversationTurnPolicyTest {
         assertNotEquals("qiuye", selected.id)
     }
 
+    @Test
+    fun `agent mention takes priority on the next turn`() {
+        val selected = ConversationTurnPolicy.nextRandomCandidate(
+            agents = agents,
+            lastAgentId = "qiuye",
+            preferredAgentIds = setOf("lizi"),
+            random = Random(7),
+        )
+
+        assertEquals("lizi", selected.id)
+    }
+
     private fun agent(id: String, name: String) = AgentProfile(
         id = id,
         name = name,

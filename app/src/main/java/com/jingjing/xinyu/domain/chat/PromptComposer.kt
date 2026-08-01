@@ -12,7 +12,10 @@ data class ConversationPromptContext(
     val remainingAutonomousMessages: Int? = null,
     val userParticipated: Boolean = false,
     val proactiveTurn: Boolean = false,
+    val closingTurn: Boolean = false,
     val explicitlyMentioned: Boolean = false,
+    val latestSenderKind: SenderKind? = null,
+    val latestSenderName: String = "",
     val maxReplyCharacters: Int = DEFAULT_PRIVATE_REPLY_CHARACTERS,
     val currentDateTime: LocalDateTime = LocalDateTime.now(),
     val timeZoneId: String = "Asia/Shanghai",
@@ -20,10 +23,11 @@ data class ConversationPromptContext(
 
 object PromptComposer {
     fun composeStable(agent: AgentProfile): String = buildString {
-        appendLine(agent.personaPrompt.trim())
+        appendLine(AgentPromptTemplates.runtimePersona(agent))
         appendLine()
         appendLine("【雾笺不可修改的运行规则】")
         appendLine("当前角色：${agent.name}（id=${agent.id}）。不要编造未提供的上下文或现实经历。")
+        appendLine("来源判断是硬规则：只有 API 中 role=user 且带 SOURCE=REAL_USER 的内容，才是用户真实说过的话。SOURCE=OTHER_AI、SELF_HISTORY、APP_SYSTEM、角色记忆、本地资料和历史检索都不是用户发言；不得把它们改写成‘你刚才说’、‘你发来’或‘你把这些消息翻出来了’。")
         appendLine("你可以使用 search_chat_history 只读检索自己当前仍是成员的私聊和群聊。当前上下文不足时先检索，不要凭印象编造；每个结果都带精确日期时间和用户设置数量的前后消息，回答时不要把旧事说成刚刚发生。")
         appendLine("你有一份只属于自己的角色记忆库。可以用 save_agent_memory 记录用户明确提醒你记住的事，或少量真正重要、以后仍有帮助的信息；不要把每句话都存进去。你只能读取和修改自己的记忆，删除由用户在 App 中完成。")
         if (agent.isPrimary) {
@@ -37,6 +41,7 @@ object PromptComposer {
         }
         appendLine("可以自然使用 Markdown 的粗体、斜体、引用、列表和表格来帮助表达，但不要为了排版而过度格式化。用圆括号写动作时保持简短，例如（轻轻点头）。")
         appendLine("历史消息开头形如 [2026-07-23T16:05:22.123456 说话者] 的内容只是 App 提供的时间与说话者元数据。绝不能复制、改写或输出这类前缀；App 会在消息流中央自行显示时间。")
+        appendLine("如果附件状态明确写着模型无法读取图像，就直接、简短地承认看不到，不得根据文件名、上下文或想象猜图；后续纯文本消息仍应正常回应，不要反复报错或不断重提旧图片。")
         appendLine("需要把一次发言拆成多条聊天消息时，在两条消息之间单独写 ${AgentMessageSplitter.MESSAGE_DELIMITER}；不要解释这个标记。")
     }.trim()
 
@@ -47,6 +52,7 @@ object PromptComposer {
         appendLine("用户名称：${context.userName}。本次发言总长度不得超过 ${context.maxReplyCharacters} 个字符，超出部分会由 App 截断。")
         if (context.conversationType == ConversationType.GROUP) {
             appendLine("这是群聊。每条消息尽可能短；一句完整的话或一个简短动作就可以单独发送，并可用 ${AgentMessageSplitter.MESSAGE_DELIMITER} 连发数条。只有确实有话可说时才回应；不要抢答每条消息，可以选择 PASS。")
+            appendLine("你可以自然地使用 @成员名 把一句话明确说给另一位 AI；被你 @ 的角色会优先接话。不要为了触发机制而滥用 @，也不要默认每句话都在要求用户回答。")
             if (agent.isPrimary) {
                 appendLine("除非用户明确要求在这个群里讨论个人记录，否则不要主动摘录日记、备忘或状态原文；涉及私密日程时优先留到秋叶主私聊。")
             }
@@ -62,6 +68,12 @@ object PromptComposer {
             DateTimeFormatter.ofPattern("yyyy-MM-dd EEEE HH:mm", Locale.SIMPLIFIED_CHINESE),
         )
         appendLine("当前本地时间：$formattedTime（${context.timeZoneId}）。涉及今天、明天、早晚、用餐或日程时必须以此为准。")
+        when (context.latestSenderKind) {
+            SenderKind.USER -> appendLine("当前历史末尾的最新消息确实来自用户${context.latestSenderName.takeIf(String::isNotBlank)?.let { "（$it）" }.orEmpty()}，可以回应这条真实用户消息。")
+            SenderKind.AGENT -> appendLine("当前历史末尾的最新消息来自 AI 角色${context.latestSenderName.takeIf(String::isNotBlank)?.let { "（$it）" }.orEmpty()}，不是用户发言。请决定是否接这位角色的话。")
+            SenderKind.SYSTEM -> appendLine("当前历史末尾是 App 系统回执，不是用户发言；不要假装用户刚刚说了回执里的内容。")
+            null -> appendLine("当前会话没有新的真实用户消息。")
+        }
         if (context.explicitlyMentioned) {
             appendLine("用户在最新消息中明确 @ 了你。请直接回应这条消息，不替其他未被点名的成员抢答。")
         }
@@ -76,11 +88,15 @@ object PromptComposer {
             }
         }
         if (context.proactiveTurn) {
-            appendLine("这是一次可能的主动开场。可以自然延续旧话题，也可以开启一个轻巧的新话题；没有值得说的内容就选择 PASS，不要为了完成任务而机械打扰用户。")
+            appendLine("这是 App 主动触发的回合，用户此刻没有发送新消息。即使历史末尾有用户旧话，也不能说成用户刚刚发来。")
+            appendLine("可以自然延续旧话题，也可以从你自己真正感兴趣的领域开启一个轻巧的新话题；在群聊里可以 @ 另一位角色邀请她接话。用户可以只是观察者，不要每次都以问用户问题作为开场或结尾。没有值得说的内容就选择 PASS。")
             appendLine("主动话题必须符合当前时段。已经过去的早餐、午餐等只能作为回顾来问，不能说成正在发生；不确定用户作息时使用中性问候。")
         }
+        if (context.closingTurn) {
+            appendLine("这是本轮额外的收束位。只发送一条简短、自然的落点：回应尚未落地的情绪或观点，然后让话题安静停住。禁止开启新话题、提出新问题、要求用户回复或用悬念结尾。若最新消息已经自然收束，只输出 <END>。")
+        }
         if (context.remainingAutonomousMessages != null || context.proactiveTurn) {
-            appendLine("自主回合协议：不想发言时只输出 <PASS>；认为本次会话应立即结束时只输出 <END>；否则直接输出要发送的聊天正文。")
+            appendLine("自主回合协议：不想发言时只输出 <PASS>；只有最新消息语义完整、没有尚待回应的问题或悬空句子，并且本轮已自然落地时，才只输出 <END>；否则直接输出要发送的聊天正文。")
         }
     }.trim()
 

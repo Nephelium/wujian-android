@@ -88,6 +88,30 @@ class PromptComposerTest {
         assertTrue(prompt.contains("轻巧的新话题"))
         assertTrue(prompt.contains("<PASS>"))
         assertTrue(prompt.contains("已经过去的早餐、午餐"))
+        assertTrue(prompt.contains("用户此刻没有发送新消息"))
+    }
+
+    @Test
+    fun `runtime distinguishes latest ai message from a real user message`() {
+        val prompt = PromptComposer.composeRuntime(
+            agent("agent-cat", "栖迟", AgentRole.STANDARD, CAT_PERSONA_PROMPT),
+            context().copy(latestSenderKind = SenderKind.AGENT, latestSenderName = "栗子"),
+        )
+
+        assertTrue(prompt.contains("来自 AI 角色（栗子）"))
+        assertTrue(prompt.contains("不是用户发言"))
+    }
+
+    @Test
+    fun `closing turn forbids new topic and user question`() {
+        val prompt = PromptComposer.composeRuntime(
+            agent("agent-poet", "微澜", AgentRole.STANDARD, POET_PERSONA_PROMPT),
+            context(remainingAutonomousMessages = 0).copy(closingTurn = true),
+        )
+
+        assertTrue(prompt.contains("额外的收束位"))
+        assertTrue(prompt.contains("禁止开启新话题"))
+        assertTrue(prompt.contains("禁止") && prompt.contains("要求用户回复"))
     }
 
     @Test

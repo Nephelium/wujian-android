@@ -42,7 +42,7 @@ class ChatReplyPreferencesTest {
         assertTrue(result.size > 1)
         assertTrue(result.all { it.length <= 90 })
         assertTrue(result.sumOf { it.length } <= 180)
-        assertTrue(result.last().endsWith("…"))
+        assertTrue(result.last().endsWith("。"))
     }
 
     @Test

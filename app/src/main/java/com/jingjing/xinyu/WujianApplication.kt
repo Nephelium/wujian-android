@@ -16,7 +16,9 @@ import com.jingjing.xinyu.data.settings.SettingsRepository
 import com.jingjing.xinyu.worker.BackgroundScheduler
 import kotlinx.coroutines.flow.first
 import com.jingjing.xinyu.domain.chat.PRIMARY_CONVERSATION_ID
+import com.jingjing.xinyu.domain.chat.AgentPromptTemplates
 import com.jingjing.xinyu.domain.bootstrap.BootstrapPolicy
+import java.time.LocalDateTime
 
 class WujianApplication : Application() {
     val container: AppContainer by lazy { AppContainer(this) }
@@ -66,6 +68,14 @@ class AppContainer(val application: Application) {
             bootstrapPreferences.edit().putBoolean(INITIAL_SEED_COMPLETED, true).apply()
         }
         repository.ensurePrimarySocialGraph(settingsRepository.settings.first())
+        if (!bootstrapPreferences.getBoolean(STANDARD_PERSONAS_067_COMPLETED, false)) {
+            repository.getAllAgents().forEach { agent ->
+                AgentPromptTemplates.replacementForExisting(agent)?.let { replacement ->
+                    repository.saveAgent(agent.copy(personaPrompt = replacement, updatedAt = LocalDateTime.now()))
+                }
+            }
+            bootstrapPreferences.edit().putBoolean(STANDARD_PERSONAS_067_COMPLETED, true).apply()
+        }
         if (!bootstrapPreferences.getBoolean("unread-v2-baseline", false)) {
             repository.markConversationRead(PRIMARY_CONVERSATION_ID)
             bootstrapPreferences.edit().putBoolean("unread-v2-baseline", true).apply()
@@ -79,5 +89,6 @@ class AppContainer(val application: Application) {
     private companion object {
         const val INITIAL_SEED_COMPLETED = "initial-seed-v3-completed"
         const val LEGACY_SHOWCASE_COMPLETED = "showcase-051-installed"
+        const val STANDARD_PERSONAS_067_COMPLETED = "standard-personas-067-completed"
     }
 }

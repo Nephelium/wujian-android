@@ -16,17 +16,22 @@ import com.jingjing.xinyu.domain.chat.ConversationType
 import com.jingjing.xinyu.domain.chat.ConversationTurnPolicy
 import com.jingjing.xinyu.domain.chat.AgentMessageSplitter
 import com.jingjing.xinyu.domain.chat.ChatReplyPreferencesCodec
+import com.jingjing.xinyu.domain.chat.GroupConversationCadence
 import com.jingjing.xinyu.domain.chat.PRIMARY_AGENT_ID
 import com.jingjing.xinyu.domain.chat.PromptComposer
 import com.jingjing.xinyu.domain.chat.SenderKind
+import com.jingjing.xinyu.domain.chat.UserMessageSubmissionPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.time.LocalDateTime
 import java.time.ZonedDateTime
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
 
 data class ConversationSendResult(
@@ -41,6 +46,8 @@ class ConversationOrchestrator(
     private val client: OpenAiCompatibleClient,
     private val toolExecutor: AiToolExecutor,
 ) {
+    private val messageSubmissionLocks = ConcurrentHashMap<String, Mutex>()
+
     suspend fun sendUserMessage(
         conversationId: String,
         text: String,
@@ -48,18 +55,23 @@ class ConversationOrchestrator(
     ): ConversationSendResult {
         val conversation = requireNotNull(repository.getConversation(conversationId)) { "会话不存在" }
         val now = LocalDateTime.now()
-        repository.saveConversationMessage(
-            ConversationMessage(
-                id = UUID.randomUUID().toString(),
-                conversationId = conversationId,
-                senderKind = SenderKind.USER,
-                senderId = null,
-                text = text.trim(),
-                createdAt = now,
-                attachmentPaths = attachmentPaths,
-                userParticipated = true,
-            ),
-        )
+        messageSubmissionLocks.getOrPut(conversationId) { Mutex() }.withLock {
+            val previous = repository.getConversationHistory(conversationId, limit = 1).lastOrNull()
+            if (!UserMessageSubmissionPolicy.isAccidentalDuplicate(previous, text, attachmentPaths, now)) {
+                repository.saveConversationMessage(
+                    ConversationMessage(
+                        id = UUID.randomUUID().toString(),
+                        conversationId = conversationId,
+                        senderKind = SenderKind.USER,
+                        senderId = null,
+                        text = text.trim(),
+                        createdAt = now,
+                        attachmentPaths = attachmentPaths,
+                        userParticipated = true,
+                    ),
+                )
+            }
+        }
         delay(USER_MESSAGE_SETTLE_MILLIS)
         val agents = repository.getConversationAgents(conversationId).filter { it.enabled }
         require(agents.isNotEmpty()) { "当前会话里没有可用角色" }
@@ -75,7 +87,7 @@ class ConversationOrchestrator(
                 userParticipated = true,
                 allowTools = agent.id == PRIMARY_AGENT_ID,
             )
-            val saved = saveAgentReplies(conversation.id, agent.id, turn, userParticipated = true)
+            val saved = saveAgentReplies(conversation, agent.id, turn, userParticipated = true)
             return ConversationSendResult(saved)
         }
 
@@ -111,7 +123,7 @@ class ConversationOrchestrator(
                 allowTools = agent.id == PRIMARY_AGENT_ID,
             )
             if (turn.replies.isNotEmpty() || turn.toolResults.isNotEmpty()) {
-                replyCount += saveAgentReplies(conversation.id, agent.id, turn, userParticipated = true)
+                replyCount += saveAgentReplies(conversation, agent.id, turn, userParticipated = true)
             }
         }
         if (replyCount == 0 && skipped.isNotEmpty()) error("请先为${skipped.joinToString("、")}填写 API Key")
@@ -141,10 +153,17 @@ class ConversationOrchestrator(
         var attempts = 0
         var qiuyeToolsAttempted = false
         var lastFailure: Throwable? = null
+        var preferredAgentIds = emptySet<String>()
+        var endedNaturally = false
         val maxAttempts = budget + candidates.size * 2
         try {
             while (session.remainingMessages > 0 && session.consecutivePasses < MAX_CONSECUTIVE_PASSES && attempts < maxAttempts) {
-            val agent = ConversationTurnPolicy.nextRandomCandidate(candidates, lastAgentId)
+            val agent = ConversationTurnPolicy.nextRandomCandidate(
+                agents = candidates,
+                lastAgentId = lastAgentId,
+                preferredAgentIds = preferredAgentIds,
+            )
+            preferredAgentIds = preferredAgentIds - agent.id
             attempts++
             val key = secretStore.readApiKey(agent.id)
             if (key.isBlank()) {
@@ -174,13 +193,16 @@ class ConversationOrchestrator(
             }
             val turn = attempted.getOrThrow()
             when {
-                turn.decision == AgentTurnDecision.END -> break
+                turn.decision == AgentTurnDecision.END -> {
+                    endedNaturally = true
+                    break
+                }
                 turn.decision == AgentTurnDecision.PASS || turn.replies.isEmpty() -> {
                     session = session.copy(consecutivePasses = session.consecutivePasses + 1)
                 }
                 else -> {
                     val saved = saveAgentReplies(
-                        conversationId = conversation.id,
+                        conversation = conversation,
                         agentId = agent.id,
                         turn = turn,
                         sessionId = session.id,
@@ -188,8 +210,22 @@ class ConversationOrchestrator(
                         maxMessages = session.remainingMessages,
                     )
                     session = session.copy(usedMessages = session.usedMessages + saved, consecutivePasses = 0)
+                    preferredAgentIds = preferredAgentIds + turn.mentionedAgentIds
                 }
             }
+                repository.saveAutonomousSession(session)
+            }
+            if (session.usedMessages > 0 && !endedNaturally) {
+                val closing = appendNaturalClosure(
+                    conversation = conversation,
+                    agents = allAgents,
+                    session = session,
+                    lastAgentId = lastAgentId,
+                    preferredAgentIds = preferredAgentIds,
+                    userParticipated = true,
+                )
+                session = closing.session
+                lastAgentId = closing.lastAgentId
                 repository.saveAutonomousSession(session)
             }
         } catch (error: CancellationException) {
@@ -216,6 +252,7 @@ class ConversationOrchestrator(
         userParticipated: Boolean,
         proactiveTurn: Boolean = false,
         explicitlyMentioned: Boolean = false,
+        closingTurn: Boolean = false,
         allowTools: Boolean,
     ): AgentReplyAttempt {
         var completion = requestAgent(
@@ -227,6 +264,7 @@ class ConversationOrchestrator(
             userParticipated = userParticipated,
             proactiveTurn = proactiveTurn,
             explicitlyMentioned = explicitlyMentioned,
+            closingTurn = closingTurn,
             allowTools = allowTools,
         )
         var supplementalMemory = ""
@@ -264,6 +302,7 @@ class ConversationOrchestrator(
                 supplementalMemory = supplementalMemory,
                 proactiveTurn = proactiveTurn,
                 explicitlyMentioned = explicitlyMentioned,
+                closingTurn = closingTurn,
                 allowTools = allowTools,
             )
         }
@@ -290,24 +329,37 @@ class ConversationOrchestrator(
             decision = if (replies.isNotEmpty() || verifiedResults.isNotEmpty()) AgentTurnDecision.REPLY else parsed.decision,
             replies = replies,
             mentionsUser = parsed.mentionsUser,
+            mentionedAgentIds = ConversationTurnPolicy.mentionedAgentIds(parsed.text, allAgents) - agent.id,
             toolResults = verifiedResults,
         )
     }
 
     private suspend fun saveAgentReplies(
-        conversationId: String,
+        conversation: Conversation,
         agentId: String,
         turn: AgentReplyAttempt,
         sessionId: String? = null,
         userParticipated: Boolean,
         maxMessages: Int = Int.MAX_VALUE,
     ): Int {
-        val selectedReplies = turn.replies.take(maxMessages.coerceAtLeast(0))
+        val selectedReplies = if (conversation.type == ConversationType.GROUP) {
+            GroupConversationCadence.fitRepliesToBudget(turn.replies, maxMessages)
+        } else {
+            turn.replies.take(maxMessages.coerceAtLeast(0))
+        }
+        if (conversation.type == ConversationType.GROUP && selectedReplies.isNotEmpty()) {
+            delay(
+                GroupConversationCadence.typingDelayMillis(
+                    characterCount = selectedReplies.sumOf(String::length),
+                    jitterMillis = Random.nextLong(150L, 851L),
+                ),
+            )
+        }
         selectedReplies.forEachIndexed { index, reply ->
             repository.saveConversationMessage(
                 ConversationMessage(
                     id = UUID.randomUUID().toString(),
-                    conversationId = conversationId,
+                    conversationId = conversation.id,
                     senderKind = SenderKind.AGENT,
                     senderId = agentId,
                     text = reply,
@@ -317,13 +369,20 @@ class ConversationOrchestrator(
                     userParticipated = userParticipated,
                 ),
             )
-            if (index < selectedReplies.lastIndex) delay(Random.nextLong(MIN_BUBBLE_DELAY_MILLIS, MAX_BUBBLE_DELAY_MILLIS))
+            if (index < selectedReplies.lastIndex) {
+                val bubbleDelay = if (conversation.type == ConversationType.GROUP) {
+                    GroupConversationCadence.bubbleDelayMillis(Random.nextLong(0L, 701L))
+                } else {
+                    Random.nextLong(MIN_DIRECT_BUBBLE_DELAY_MILLIS, MAX_DIRECT_BUBBLE_DELAY_MILLIS)
+                }
+                delay(bubbleDelay)
+            }
         }
         turn.toolResults.forEach { result ->
             repository.saveConversationMessage(
                 ConversationMessage(
                     id = UUID.randomUUID().toString(),
-                    conversationId = conversationId,
+                    conversationId = conversation.id,
                     senderKind = SenderKind.SYSTEM,
                     senderId = null,
                     text = if (result.success) result.message else "未执行：${result.message}",
@@ -371,7 +430,7 @@ class ConversationOrchestrator(
         )
         val saved = if (result.decision == AgentTurnDecision.REPLY) {
             saveAgentReplies(
-                conversationId = conversation.id,
+                conversation = conversation,
                 agentId = agent.id,
                 turn = result,
                 userParticipated = false,
@@ -405,10 +464,17 @@ class ConversationOrchestrator(
         repository.saveAutonomousSession(session)
         var lastAgentId: String? = null
         var attempts = 0
+        var preferredAgentIds = emptySet<String>()
+        var endedNaturally = false
         val maxAttempts = budget + agents.size * 2
         try {
             while (session.remainingMessages > 0 && session.consecutivePasses < MAX_CONSECUTIVE_PASSES && attempts < maxAttempts) {
-            val agent = ConversationTurnPolicy.nextRandomCandidate(agents, lastAgentId)
+            val agent = ConversationTurnPolicy.nextRandomCandidate(
+                agents = agents,
+                lastAgentId = lastAgentId,
+                preferredAgentIds = preferredAgentIds,
+            )
+            preferredAgentIds = preferredAgentIds - agent.id
             attempts++
             val key = secretStore.readApiKey(agent.id)
             if (key.isBlank()) {
@@ -438,13 +504,16 @@ class ConversationOrchestrator(
             val result = attempted.getOrThrow()
             when (result.decision) {
                 AgentTurnDecision.PASS -> session = session.copy(consecutivePasses = session.consecutivePasses + 1)
-                AgentTurnDecision.END -> break
+                AgentTurnDecision.END -> {
+                    endedNaturally = true
+                    break
+                }
                 AgentTurnDecision.REPLY -> {
                     if (result.replies.isEmpty()) {
                         session = session.copy(consecutivePasses = session.consecutivePasses + 1)
                     } else {
                         val saved = saveAgentReplies(
-                            conversationId = conversation.id,
+                            conversation = conversation,
                             agentId = agent.id,
                             turn = result,
                             sessionId = session.id,
@@ -452,9 +521,23 @@ class ConversationOrchestrator(
                             maxMessages = session.remainingMessages,
                         )
                         session = session.copy(usedMessages = session.usedMessages + saved, consecutivePasses = 0)
+                        preferredAgentIds = preferredAgentIds + result.mentionedAgentIds
                     }
                 }
             }
+                repository.saveAutonomousSession(session)
+            }
+            if (session.usedMessages > 0 && !endedNaturally) {
+                val closing = appendNaturalClosure(
+                    conversation = conversation,
+                    agents = agents,
+                    session = session,
+                    lastAgentId = lastAgentId,
+                    preferredAgentIds = preferredAgentIds,
+                    userParticipated = false,
+                )
+                session = closing.session
+                lastAgentId = closing.lastAgentId
                 repository.saveAutonomousSession(session)
             }
         } catch (error: CancellationException) {
@@ -471,6 +554,60 @@ class ConversationOrchestrator(
         return session.usedMessages
     }
 
+    private suspend fun appendNaturalClosure(
+        conversation: Conversation,
+        agents: List<AgentProfile>,
+        session: AutonomousSession,
+        lastAgentId: String?,
+        preferredAgentIds: Set<String>,
+        userParticipated: Boolean,
+    ): ClosingTurnResult {
+        val shuffled = agents.shuffled()
+        val ordered = shuffled.sortedBy { agent ->
+            when {
+                agent.id in preferredAgentIds -> 0
+                agent.id != lastAgentId -> 1
+                else -> 2
+            }
+        }
+        ordered.forEach { agent ->
+            val key = secretStore.readApiKey(agent.id)
+            if (key.isBlank()) return@forEach
+            val attempted = runCatching {
+                requestTurn(
+                    agent = agent,
+                    conversation = conversation,
+                    allAgents = agents,
+                    apiKey = key,
+                    remaining = 0,
+                    userParticipated = userParticipated,
+                    closingTurn = true,
+                    allowTools = false,
+                )
+            }
+            attempted.exceptionOrNull()?.let { error ->
+                if (error is CancellationException) throw error
+            }
+            val turn = attempted.getOrNull() ?: return@forEach
+            if (turn.decision != AgentTurnDecision.REPLY || turn.replies.isEmpty()) return@forEach
+            val saved = saveAgentReplies(
+                conversation = conversation,
+                agentId = agent.id,
+                turn = turn,
+                sessionId = session.id,
+                userParticipated = userParticipated,
+                maxMessages = GroupConversationCadence.EXTRA_CLOSING_MESSAGES,
+            )
+            if (saved > 0) {
+                return ClosingTurnResult(
+                    session = session.copy(usedMessages = session.usedMessages + saved, consecutivePasses = 0),
+                    lastAgentId = agent.id,
+                )
+            }
+        }
+        return ClosingTurnResult(session, lastAgentId)
+    }
+
     private suspend fun requestAgent(
         agent: AgentProfile,
         conversation: Conversation,
@@ -481,6 +618,7 @@ class ConversationOrchestrator(
         supplementalMemory: String = "",
         proactiveTurn: Boolean = false,
         explicitlyMentioned: Boolean = false,
+        closingTurn: Boolean = false,
         allowTools: Boolean,
     ): AiCompletion {
         val settings = settingsRepository.settings.first()
@@ -492,6 +630,15 @@ class ConversationOrchestrator(
             ConversationType.GROUP -> preferences.groupLimit(conversation.id, agent.id)
         }
         val currentTime = ZonedDateTime.now()
+        val history = repository.getConversationHistory(conversation.id)
+        val latestMessage = history.lastOrNull()
+        val agentNames = allAgents.associate { it.id to it.name }
+        val latestSenderName = when (latestMessage?.senderKind) {
+            SenderKind.USER -> settings.userName
+            SenderKind.AGENT -> latestMessage.senderId?.let(agentNames::get).orEmpty()
+            SenderKind.SYSTEM -> "App"
+            null -> ""
+        }
         val promptContext = ConversationPromptContext(
                 userName = settings.userName,
                 conversationTitle = conversation.title,
@@ -500,7 +647,10 @@ class ConversationOrchestrator(
                 remainingAutonomousMessages = remaining,
                 userParticipated = userParticipated,
                 proactiveTurn = proactiveTurn,
+                closingTurn = closingTurn,
                 explicitlyMentioned = explicitlyMentioned,
+                latestSenderKind = latestMessage?.senderKind,
+                latestSenderName = latestSenderName,
                 maxReplyCharacters = maxReplyCharacters,
                 currentDateTime = currentTime.toLocalDateTime(),
                 timeZoneId = currentTime.zone.id,
@@ -537,8 +687,9 @@ class ConversationOrchestrator(
         return client.completeAgent(
             config = config,
             apiKey = apiKey,
-            history = repository.getConversationHistory(conversation.id),
-            agentNames = allAgents.associate { it.id to it.name },
+            history = history,
+            agentNames = agentNames,
+            userName = settings.userName,
             localContext = stableLocalContext,
             conversationContext = conversationPrompt,
             runtimeContext = buildString {
@@ -555,7 +706,13 @@ class ConversationOrchestrator(
         val decision: AgentTurnDecision,
         val replies: List<String>,
         val mentionsUser: Boolean,
+        val mentionedAgentIds: Set<String> = emptySet(),
         val toolResults: List<ToolExecution> = emptyList(),
+    )
+
+    private data class ClosingTurnResult(
+        val session: AutonomousSession,
+        val lastAgentId: String?,
     )
 
     private fun nextEligibleAt(conversation: Conversation, from: LocalDateTime): LocalDateTime {
@@ -570,8 +727,8 @@ class ConversationOrchestrator(
         const val MAX_MEMORY_SEARCH_ROUNDS = 2
         const val MAX_CONSECUTIVE_PASSES = 3
         const val USER_MESSAGE_SETTLE_MILLIS = 650L
-        const val MIN_BUBBLE_DELAY_MILLIS = 180L
-        const val MAX_BUBBLE_DELAY_MILLIS = 520L
+        const val MIN_DIRECT_BUBBLE_DELAY_MILLIS = 180L
+        const val MAX_DIRECT_BUBBLE_DELAY_MILLIS = 520L
     }
 }
 
