@@ -25,12 +25,13 @@
 
 ## 当前版本
 
-当前为 `0.6.7` 上下文隔离与群聊自然会话版本，主要能力包括：
+当前为 `0.6.8` 日志草稿安全修复版本，主要能力包括：
 
 - Room 本地持久化：备忘、日记、每日状态、日程、聊天、角色记忆、附件和 AI 操作日志会跨重启保留；
 - 可编辑主页：可写入“留下一点此刻”，也可修改当日内心天气及精力、压力、社交意愿等量化状态；
 - 真实记录页：搜索、类型与年月组合筛选，支持标准卡片/三列超小缩略图切换、新建日记/备忘/灵感及二次确认删除；
 - 预览优先的块级编辑器：已有记录先预览，点击编辑后可使用标题、正文、小标题、引用、清单、分隔线和图片；段落类型作用于选区或光标所在行；
+- 日志草稿防丢失：主界面与小组件编辑窗口默认锁定竖屏；标题、分类、富文本块、图片路径、表格和编辑模式同时写入 Compose SavedState，即使 Activity 被系统重建，也会恢复尚未点击保存的内容；
 - 可重新分类：编辑任何记录时可在日记、备忘和灵感之间切换，主页随手记也能在记录页重新归类；
 - 可撤除分隔线：分隔线插入当前段落之后，不再自动拆出第二个输入框，并在编辑态提供单独删除入口；
 - 富文本、表格与图片：选区级加粗、斜体、下划线、删除线、字号和八色面板；可选择行列插入表格、直接编辑单元格并增删行列；图片通过系统选择器导入，可选小、中、满宽，不要求图片说明；
@@ -106,7 +107,7 @@ AI 会按需读取自己有权访问的上下文，但日记、备忘、日程�
 Debug APK 默认位于：
 
 ```text
-%USERPROFILE%\.gradle\wujian-build\app\outputs\apk\debug\Wujian-0.6.7-debug.apk
+%USERPROFILE%\.gradle\wujian-build\app\outputs\apk\debug\Wujian-0.6.8-debug.apk
 ```
 
 不想自行构建时，可从仓库的 [Releases](https://github.com/Nephelium/wujian-android/releases) 下载按版本重命名的 Debug APK。Debug 包仅用于个人测试，不适合作为正式商店发行包。
@@ -115,4 +116,4 @@ Debug APK 默认位于：
 
 仓库当前公开用于展示、备份和代码审阅，尚未附加开源许可证。公开可见不等于获得复制、修改或再分发授权；正式开源时会单独选择并补充许可证。提交前会扫描常见密钥格式，`local.properties`、Keystore、API Key、备份文件和 APK 构建目录均不会进入源码提交。
 
-项目约束见 [`AGENT.md`](AGENT.md)，本轮上下文、图片降级与群聊收束设计见 [`docs/plans/2026-08-01-ai-context-vision-group-067-design.md`](docs/plans/2026-08-01-ai-context-vision-group-067-design.md)，日历设计见 [`docs/plans/2026-07-22-calendar-four-metrics-065.md`](docs/plans/2026-07-22-calendar-four-metrics-065.md)，关键架构决策见 [`docs/adr/`](docs/adr/)。
+项目约束见 [`AGENT.md`](AGENT.md)，本轮日志草稿与屏幕方向保护设计见 [`docs/plans/2026-08-01-editor-draft-rotation-068-design.md`](docs/plans/2026-08-01-editor-draft-rotation-068-design.md)，上下文与群聊设计见 [`docs/plans/2026-08-01-ai-context-vision-group-067-design.md`](docs/plans/2026-08-01-ai-context-vision-group-067-design.md)，关键架构决策见 [`docs/adr/`](docs/adr/)。

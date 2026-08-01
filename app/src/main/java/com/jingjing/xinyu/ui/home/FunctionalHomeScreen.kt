@@ -71,6 +71,7 @@ import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.roundToInt
 
 @Composable
 fun FunctionalHomeScreen(
@@ -331,8 +332,8 @@ private fun DailyStateEditorDialog(
                 onSave(
                     DailyState(
                         date = date,
-                        mood = mood.toInt(), energy = energy.toInt(), stress = stress.toInt(),
-                        social = social.toInt(), sleep = initial?.sleep ?: 3, source = StateSource.SELF, note = note.trim(),
+                        mood = metricStepValue(mood), energy = metricStepValue(energy), stress = metricStepValue(stress),
+                        social = metricStepValue(social), sleep = initial?.sleep ?: 3, source = StateSource.SELF, note = note.trim(),
                     ),
                 )
             }) { Text("保存") }
@@ -405,9 +406,16 @@ fun CalendarItemEditorDialog(
 
 @Composable
 private fun StateSlider(label: String, value: Float, range: ClosedFloatingPointRange<Float>, onChange: (Float) -> Unit) {
-    Text("$label  ${value.toInt()}", style = MaterialTheme.typography.labelLarge)
-    Slider(value = value, onValueChange = onChange, valueRange = range, steps = (range.endInclusive - range.start).toInt() - 1)
+    Text("$label  ${metricStepValue(value)}", style = MaterialTheme.typography.labelLarge)
+    Slider(
+        value = value,
+        onValueChange = { onChange(metricStepValue(it).toFloat()) },
+        valueRange = range,
+        steps = metricStepValue(range.endInclusive - range.start) - 1,
+    )
 }
+
+internal fun metricStepValue(value: Float): Int = value.roundToInt()
 
 private fun Int.asSigned(): String = if (this > 0) "+$this" else toString()
 private fun moodSymbol(value: Int): String = when {

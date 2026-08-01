@@ -48,6 +48,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -101,6 +103,16 @@ import com.jingjing.xinyu.ui.theme.RoseMist
 import com.jingjing.xinyu.ui.theme.SageMist
 import java.time.format.DateTimeFormatter
 
+private val RichDocumentStateSaver = Saver<RichDocument, String>(
+    save = { document -> RichDocumentCodec.encode(document) },
+    restore = { value -> RichDocumentCodec.decode(value) },
+)
+
+private val EntryKindStateSaver = Saver<EntryKind, String>(
+    save = { kind -> kind.name },
+    restore = { value -> runCatching { EntryKind.valueOf(value) }.getOrDefault(EntryKind.JOURNAL) },
+)
+
 @Composable
 fun FunctionalEntryEditorScreen(
     entryId: String?,
@@ -110,14 +122,14 @@ fun FunctionalEntryEditorScreen(
 ) {
     val entryFlow = remember(entryId) { entryId?.let(viewModel::observeEntry) }
     val existing by entryFlow?.collectAsStateWithLifecycle(initialValue = null) ?: remember { mutableStateOf(null) }
-    var title by remember(entryId) { mutableStateOf("") }
-    var kind by remember(entryId) { mutableStateOf(initialKind) }
-    var document by remember(entryId) { mutableStateOf(RichDocument()) }
-    var activeBlockId by remember(entryId) { mutableStateOf<String?>(null) }
-    var initialized by remember(entryId) { mutableStateOf(false) }
-    var editing by remember(entryId) { mutableStateOf(entryId == null) }
-    var showTableDialog by remember(entryId) { mutableStateOf(false) }
-    var showCalendarDialog by remember(entryId) { mutableStateOf(false) }
+    var title by rememberSaveable(entryId) { mutableStateOf("") }
+    var kind by rememberSaveable(entryId, stateSaver = EntryKindStateSaver) { mutableStateOf(initialKind) }
+    var document by rememberSaveable(entryId, stateSaver = RichDocumentStateSaver) { mutableStateOf(RichDocument()) }
+    var activeBlockId by rememberSaveable(entryId) { mutableStateOf<String?>(null) }
+    var initialized by rememberSaveable(entryId) { mutableStateOf(false) }
+    var editing by rememberSaveable(entryId) { mutableStateOf(entryId == null) }
+    var showTableDialog by rememberSaveable(entryId) { mutableStateOf(false) }
+    var showCalendarDialog by rememberSaveable(entryId) { mutableStateOf(false) }
     val textValues = remember(entryId) { mutableStateMapOf<String, TextFieldValue>() }
 
     fun loadDocument(source: RichDocument) {
@@ -128,6 +140,15 @@ fun FunctionalEntryEditorScreen(
     }
 
     LaunchedEffect(entryId, existing) {
+        if (initialized && textValues.isEmpty()) {
+            document.blocks.filter(DocumentBlock::isText).forEach { block ->
+                val selection = if (block.id == activeBlockId) TextRange(block.text.length) else TextRange.Zero
+                textValues[block.id] = TextFieldValue(block.text, selection)
+            }
+            if (activeBlockId !in textValues.keys) {
+                activeBlockId = document.blocks.firstOrNull(DocumentBlock::isText)?.id
+            }
+        }
         if (!initialized && (entryId == null || existing != null)) {
             val loaded = existing
             title = loaded?.title.orEmpty()

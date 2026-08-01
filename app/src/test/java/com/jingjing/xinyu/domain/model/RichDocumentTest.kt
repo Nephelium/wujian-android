@@ -6,6 +6,35 @@ import org.junit.Test
 
 class RichDocumentTest {
     @Test
+    fun `saved state payload preserves an unsaved journal draft across recreation`() {
+        val draft = RichDocument(
+            blocks = listOf(
+                DocumentBlock(
+                    id = "body",
+                    text = "这是旋转前尚未保存的正文",
+                    marks = listOf(InlineMark(2, 6, type = InlineMarkType.BOLD)),
+                ),
+                DocumentBlock(
+                    id = "table",
+                    type = BlockType.TABLE,
+                    tableRows = listOf(listOf("日期", "心情"), listOf("8月1日", "平静")),
+                ),
+                DocumentBlock(
+                    id = "image",
+                    type = BlockType.IMAGE,
+                    imagePath = "C:/private/draft-image.jpg",
+                    imageWidthFraction = 0.65f,
+                ),
+            ),
+        )
+
+        val savedStatePayload = RichDocumentCodec.encode(draft)
+        val restored = RichDocumentCodec.decode(savedStatePayload)
+
+        assertEquals(draft, restored)
+    }
+
+    @Test
     fun `codec keeps blocks images and inline marks`() {
         val document = RichDocument(
             blocks = listOf(
