@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -265,6 +266,29 @@ fun FunctionalSettingsScreen(viewModel: AppViewModel, onBack: () -> Unit, onOpen
             }
         }
 
+        Spacer(Modifier.height(22.dp))
+        SectionLabel("AI 读取与费用")
+        Spacer(Modifier.height(10.dp))
+        SoftCard(Modifier.fillMaxWidth(), MaterialTheme.colorScheme.surface) {
+            Text("每轮参考文字 · ${draft.aiContextCharacters} 字符", style = MaterialTheme.typography.titleMedium)
+            Slider(value = draft.aiContextCharacters.toFloat(), onValueChange = {
+                draft = draft.copy(aiContextCharacters = (kotlin.math.round(it / 2000f).toInt() * 2000).coerceIn(6_000, 60_000)); dirty = true
+            }, valueRange = 6000f..60000f, steps = 26)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(6000 to "节省", 12000 to "均衡", 24000 to "丰富").forEach { (amount, label) ->
+                    FilterChip(selected = draft.aiContextCharacters == amount,
+                        onClick = { draft = draft.copy(aiContextCharacters = amount); dirty = true }, label = { Text(label) })
+                }
+            }
+            Text("默认 12,000 字符。聊天和自动日记共用此预算，按需挑选历史、日记、行程、随手记与灵感。调小会减少每次带入的内容，旧记录仍可检索。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(12.dp))
+            Text("优先参考最近 ${draft.aiRecentDays} 天", style = MaterialTheme.typography.titleMedium)
+            Slider(value = draft.aiRecentDays.toFloat(), onValueChange = {
+                draft = draft.copy(aiRecentDays = kotlin.math.round(it).toInt().coerceIn(3, 60)); dirty = true
+            }, valueRange = 3f..60f, steps = 56)
+            Text("这是文字预算，并非收费 token 上限。人格与工具说明、图片、最新一条很长的输入，以及额外检索调用仍会产生费用。AI 只应根据实际读到的内容作答。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            TextButton(onClick = { saveDraft(viewModel, draft, apiKeyDraft) { dirty = false } }) { Text("保存读取设置") }
+        }
         Spacer(Modifier.height(22.dp))
         SectionLabel("AI 长期记忆")
         Spacer(Modifier.height(10.dp))

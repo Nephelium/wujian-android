@@ -1,0 +1,6 @@
+
+com.jingjing.xinyu.data.DiaryAccessTest:.
+
+Time: 0.131
+
+OK (1 test)

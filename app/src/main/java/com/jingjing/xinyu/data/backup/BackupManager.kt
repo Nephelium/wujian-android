@@ -507,6 +507,8 @@ private fun settingsToJson(value: AppSettings): JSONObject = JSONObject()
     .put("proactiveMinimumIntervalMinutes", value.proactiveMinimumIntervalMinutes)
     .put("proactiveMaxMessages", value.proactiveMaxMessages)
     .put("chatRecallContextRadius", value.chatRecallContextRadius)
+    .put("aiContextCharacters", value.aiContextCharacters)
+    .put("aiRecentDays", value.aiRecentDays)
     .put("chatReplyPreferencesJson", value.chatReplyPreferencesJson)
     .put("proactiveWifiOnly", value.proactiveWifiOnly).put("proactiveChargingOnly", value.proactiveChargingOnly)
     .put("customAgentTemplatesJson", value.customAgentTemplatesJson)
@@ -528,6 +530,8 @@ private fun settingsFromJson(o: JSONObject): AppSettings = AppSettings(
     proactiveMinimumIntervalMinutes = o.optInt("proactiveMinimumIntervalMinutes", 120).coerceAtLeast(120),
     proactiveMaxMessages = o.optInt("proactiveMaxMessages", 10).coerceIn(1, 20),
     chatRecallContextRadius = o.optInt("chatRecallContextRadius", 5).coerceIn(2, 12),
+    aiContextCharacters = o.optInt("aiContextCharacters", 12_000).coerceIn(6_000, 60_000),
+    aiRecentDays = o.optInt("aiRecentDays", 14).coerceIn(3, 60),
     chatReplyPreferencesJson = o.optString("chatReplyPreferencesJson", "{}"),
     proactiveWifiOnly = o.optBoolean("proactiveWifiOnly", false),
     proactiveChargingOnly = o.optBoolean("proactiveChargingOnly", false),

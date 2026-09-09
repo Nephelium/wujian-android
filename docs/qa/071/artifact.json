@@ -1,0 +1,10 @@
+{
+  "version": "0.7.1",
+  "versionCode": 17,
+  "package": "com.jingjing.xinyu",
+  "apk": "Wujian-0.7.1-debug.apk",
+  "bytes": 93390053,
+  "sha256": "ea405b6199606c81812891c151fe04c8cb366aef14bb7446d9e8115c1cfd456c",
+  "signingCertificateSha256": "2d49cff6ca6560e844e443ab93b3c2e2764876d80e95a6e06287fbacdc3d0863",
+  "credentialScan": "No provided credential values in tracked/unignored source files or uncompressed APK members"
+}

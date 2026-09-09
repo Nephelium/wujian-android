@@ -47,6 +47,8 @@ data class AppSettings(
     val proactiveWifiOnly: Boolean = false,
     val proactiveChargingOnly: Boolean = false,
     val chatRecallContextRadius: Int = 5,
+    val aiContextCharacters: Int = 12_000,
+    val aiRecentDays: Int = 14,
     val chatReplyPreferencesJson: String = "{}",
     val customAgentTemplatesJson: String = "[]",
     val wallpaperPreferencesJson: String = "{}",

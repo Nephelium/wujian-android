@@ -1,0 +1,6 @@
+
+com.jingjing.xinyu.data.UpgradeSafetyTest:.
+
+Time: 0.055
+
+OK (1 test)

@@ -37,6 +37,8 @@ class SettingsRepository(private val context: Context) {
         val proactiveWifiOnly = booleanPreferencesKey("proactive_wifi_only")
         val proactiveChargingOnly = booleanPreferencesKey("proactive_charging_only")
         val chatRecallContextRadius = intPreferencesKey("chat_recall_context_radius")
+        val aiContextCharacters = intPreferencesKey("ai_context_characters")
+        val aiRecentDays = intPreferencesKey("ai_recent_days")
         val chatReplyPreferencesJson = stringPreferencesKey("chat_reply_preferences_json")
         val customAgentTemplatesJson = stringPreferencesKey("custom_agent_templates_json")
         val wallpaperPreferencesJson = stringPreferencesKey("wallpaper_preferences_json")
@@ -73,6 +75,8 @@ class SettingsRepository(private val context: Context) {
             preferences[Keys.proactiveWifiOnly] = updated.proactiveWifiOnly
             preferences[Keys.proactiveChargingOnly] = updated.proactiveChargingOnly
             preferences[Keys.chatRecallContextRadius] = updated.chatRecallContextRadius.coerceIn(2, 12)
+            preferences[Keys.aiContextCharacters] = updated.aiContextCharacters.coerceIn(6_000, 60_000)
+            preferences[Keys.aiRecentDays] = updated.aiRecentDays.coerceIn(3, 60)
             preferences[Keys.chatReplyPreferencesJson] = updated.chatReplyPreferencesJson
             preferences[Keys.customAgentTemplatesJson] = updated.customAgentTemplatesJson
             preferences[Keys.wallpaperPreferencesJson] = updated.wallpaperPreferencesJson
@@ -114,6 +118,8 @@ class SettingsRepository(private val context: Context) {
             proactiveWifiOnly = preferences[Keys.proactiveWifiOnly] ?: false,
             proactiveChargingOnly = preferences[Keys.proactiveChargingOnly] ?: false,
             chatRecallContextRadius = (preferences[Keys.chatRecallContextRadius] ?: 5).coerceIn(2, 12),
+            aiContextCharacters = (preferences[Keys.aiContextCharacters] ?: 12_000).coerceIn(6_000, 60_000),
+            aiRecentDays = (preferences[Keys.aiRecentDays] ?: 14).coerceIn(3, 60),
             chatReplyPreferencesJson = preferences[Keys.chatReplyPreferencesJson] ?: "{}",
             customAgentTemplatesJson = preferences[Keys.customAgentTemplatesJson] ?: "[]",
             wallpaperPreferencesJson = preferences[Keys.wallpaperPreferencesJson] ?: "{}",

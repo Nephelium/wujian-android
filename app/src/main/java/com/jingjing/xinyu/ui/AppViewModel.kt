@@ -517,7 +517,7 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
                 val key = apiKey.value
                 require(key.isNotBlank()) { "请先到设置里填写 API Key" }
                 val history = repository.getChatHistory()
-                val context = repository.contextForAi(maxCharacters = 80_000)
+                val context = repository.contextForAi(maxCharacters = com.jingjing.xinyu.domain.ai.AiContextBudget(settings.value.aiContextCharacters).references, recentDays = settings.value.aiRecentDays)
                 val completion = container.aiClient.complete(settings.value, key, history, context)
                 val executions = completion.toolCalls.take(4).map {
                     container.aiToolExecutor.execute(it, callerAgentId = PRIMARY_AGENT_ID)

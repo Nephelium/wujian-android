@@ -645,19 +645,32 @@ class WujianRepository(val database: WujianDatabase) {
 
     suspend fun getActionLog(id: String): AiActionLogEntity? = actionDao.getById(id)
 
-    suspend fun contextForAi(maxCharacters: Int = 24_000): String {
-        val entries = entryDao.getAll()
-        val states = stateDao.getAll()
-        val events = calendarDao.getAll()
-        val now = LocalDateTime.now()
-        return com.jingjing.xinyu.domain.ai.LocalContextBudget.compose(
-            entries = entries.map { "id=${it.id} rev=${it.revision} date=${it.logicalDate} kind=${it.kind} title=${it.title}\n${it.plainText}" },
+    suspend fun contextForAi(maxCharacters: Int = 12_000, referenceDate: LocalDate = logicalDate(LocalDateTime.now()), recentDays: Int = 14): String {
+        val allEntries = entryDao.getAll().map { it.toDomain() }
+        val from = referenceDate.minusDays(recentDays.coerceIn(3, 60).toLong() - 1)
+        val entries = allEntries.filter { !it.logicalDate.isBefore(from) && !it.logicalDate.isAfter(referenceDate) }
+            .sortedByDescending { it.logicalDate }
+        val journals = entries.filter { it.kind == EntryKind.JOURNAL && !it.isAiDraft }
+        val notes = entries.filter { it.kind == EntryKind.NOTE }
+        val ideas = entries.filter { it.kind == EntryKind.IDEA }
+        val otherEntries = entries.filterNot { it in journals || it.kind == EntryKind.NOTE || it.kind == EntryKind.IDEA }
+        val states = stateDao.getAll().filter { it.date >= from.toString() && it.date <= referenceDate.toString() }
+        val events = calendarDao.getAll().filter { it.startsAt.take(10) >= from.toString() && it.startsAt.take(10) <= referenceDate.plusDays(7).toString() }
+        val now = referenceDate.atTime(12, 0)
+        val inventory = "[本地记录读取范围] 全库已保存日记（非 AI 草稿）=${allEntries.count { it.kind == EntryKind.JOURNAL && !it.isAiDraft }}；全部记录=${allEntries.size}。下方为 $from 至 $referenceDate 的有限节选，日程另含未来七天计划；计划不表示实际发生。用 search_local_entries/read_local_entry/search_calendar 可查全库，不可据节选声称无权限。\n"
+        fun record(entry: Entry) = "id=${entry.id} rev=${entry.revision} date=${entry.logicalDate} kind=${entry.kind} is_ai_draft=${entry.isAiDraft} title=${entry.title.take(300)}\n${RichDocumentCodec.decode(entry.documentJson, entry.plainText).plainText()}"
+        if (maxCharacters < inventory.length + 64) return inventory.take(maxCharacters.coerceAtLeast(0))
+        return inventory + com.jingjing.xinyu.domain.ai.LocalContextBudget.compose(
+            entries = otherEntries.map(::record),
+            journals = journals.map(::record),
+            notes = notes.map(::record),
+            ideas = ideas.map(::record),
             states = states.map { "date=${it.date} mood=${it.mood} energy=${it.energy} stress=${it.stress} social=${it.social} note=${it.note}" },
             events = events.sortedWith(compareBy<com.jingjing.xinyu.data.local.CalendarItemEntity> {
                 it.isCompleted || it.startsAt < now.toString()
             }.thenBy { kotlin.math.abs(java.time.Duration.between(now, LocalDateTime.parse(it.startsAt)).toMinutes()) })
                 .map { "id=${it.id} startsAt=${it.startsAt} title=${it.title} completed=${it.isCompleted}" },
-            maxCharacters = maxCharacters,
+            maxCharacters = maxCharacters - inventory.length,
         )
     }
 }

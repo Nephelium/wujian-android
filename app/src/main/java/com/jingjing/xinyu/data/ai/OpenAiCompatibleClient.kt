@@ -107,6 +107,7 @@ class OpenAiCompatibleClient {
             allowTools = config.canUseLocalTools,
             allowMemorySearch = config.canSearchChatHistory,
             allowAgentMemoryTools = config.canUseAgentMemoryTools,
+            allowLocalEntryRead = config.canReadLocalEntries,
         )
     }
 
@@ -129,12 +130,10 @@ class OpenAiCompatibleClient {
                     ),
                 )
             }
-            val officialDeepSeekLargeContext = AiTransportPolicy.isOfficialDeepSeek(config.baseUrl) &&
-                config.model.startsWith("deepseek-", ignoreCase = true)
             val selectedHistory = selectRecentConversationHistory(
                 history = history,
-                maxMessages = if (officialDeepSeekLargeContext) 180 else 100,
-                maxCharacters = if (officialDeepSeekLargeContext) 170_000 else 60_000,
+                maxMessages = 100,
+                maxCharacters = config.historyMaxCharacters.coerceIn(1000, 60_000),
             )
             val imageCapability = AiTransportPolicy.imageInputCapability(config.baseUrl, config.model)
             val imageMessageIds = selectedHistory.filter { it.senderKind == SenderKind.USER && it.attachmentPaths.isNotEmpty() }
@@ -190,6 +189,7 @@ class OpenAiCompatibleClient {
         allowTools: Boolean,
         allowMemorySearch: Boolean,
         allowAgentMemoryTools: Boolean,
+        allowLocalEntryRead: Boolean = false,
     ): AiCompletion {
         require(apiKey.isNotBlank()) { "请先为这个角色填写 API Key" }
         require(baseUrl.startsWith("https://")) { "Base URL 必须使用 HTTPS" }
@@ -206,8 +206,8 @@ class OpenAiCompatibleClient {
             if (AiTransportPolicy.isOfficialDeepSeek(baseUrl) && model.startsWith("deepseek-v4")) {
                 body.put("thinking", JSONObject().put("type", "disabled"))
             }
-            if (allowTools || allowMemorySearch || allowAgentMemoryTools) {
-                body.put("tools", toolDefinitions(allowTools, allowMemorySearch, allowAgentMemoryTools)).put("tool_choice", "auto")
+            if (allowTools || allowMemorySearch || allowAgentMemoryTools || allowLocalEntryRead) {
+                body.put("tools", toolDefinitions(allowTools, allowMemorySearch, allowAgentMemoryTools, allowLocalEntryRead)).put("tool_choice", "auto")
             }
             val request = Request.Builder()
                 .url(endpoint)
@@ -252,7 +252,7 @@ class OpenAiCompatibleClient {
         }
         return AiCompletion(
             text = message.optString("content").takeUnless { it == "null" }.orEmpty(),
-            toolCalls = if (allowTools || allowMemorySearch || allowAgentMemoryTools) calls else emptyList(),
+            toolCalls = if (allowTools || allowMemorySearch || allowAgentMemoryTools || allowLocalEntryRead) calls else emptyList(),
             usage = AiUsage(usage?.optInt("prompt_tokens") ?: 0, usage?.optInt("prompt_cache_hit_tokens") ?: 0, usage?.optInt("completion_tokens") ?: 0),
         )
     }
@@ -420,11 +420,33 @@ class OpenAiCompatibleClient {
         return selected.toList()
     }
 
-    private fun toolDefinitions(
+    internal fun toolDefinitions(
         includeWriteTools: Boolean,
         includeMemorySearch: Boolean,
         includeAgentMemoryTools: Boolean,
+        includeLocalEntryRead: Boolean = false,
     ): JSONArray = JSONArray().apply {
+        if (includeLocalEntryRead) {
+            put(tool(LocalEntryReader.SEARCH, "只读搜索全部本地日记、随手记、备忘和灵感，包括用户自己写的日记。列出记录时 query 留空；查特定日记可设 kind=JOURNAL 和日期。草稿与非草稿均可读。", JSONObject().put("type", "object")
+                .put("properties", JSONObject().put("query", stringProperty("具体关键词，可空；多个词用空格分隔，不要把问题整句作为关键词"))
+                    .put("kind", enumProperty("ALL", "JOURNAL", "NOTE", "IDEA", "WISH"))
+                    .put("date_from", stringProperty("起始逻辑日期 YYYY-MM-DD，可省略"))
+                    .put("date_to", stringProperty("结束逻辑日期 YYYY-MM-DD，可省略"))
+                    .put("is_ai_draft", JSONObject().put("type", "boolean").put("description", "false 查非 AI 草稿；省略则均包含"))
+                    .put("offset", JSONObject().put("type", "integer").put("minimum", 0))
+                    .put("limit", JSONObject().put("type", "integer").put("minimum", 1).put("maximum", 12)))))
+            put(tool(LocalEntryReader.READ, "按搜索结果的 entry_id 读取日记等记录的真实正文。依据 has_more 与 next_offset 继续读取长文，不修改数据。", JSONObject().put("type", "object")
+                .put("properties", JSONObject().put("entry_id", stringProperty("真实记录 ID"))
+                    .put("offset", JSONObject().put("type", "integer").put("minimum", 0))
+                    .put("limit", JSONObject().put("type", "integer").put("minimum", 1).put("maximum", 8000)))
+                .put("required", JSONArray(listOf("entry_id")))))
+            put(tool(LocalEntryReader.CALENDAR, "只读搜索全库行程，不受自动参考的近期范围限制；未来计划不等于已发生的事件。", JSONObject().put("type", "object")
+                .put("properties", JSONObject().put("query", stringProperty("标题关键词，可空"))
+                    .put("date_from", stringProperty("起始日期 YYYY-MM-DD，可省略"))
+                    .put("date_to", stringProperty("结束日期 YYYY-MM-DD，可省略"))
+                    .put("offset", JSONObject().put("type", "integer").put("minimum", 0))
+                    .put("limit", JSONObject().put("type", "integer").put("minimum", 1).put("maximum", 12)))))
+        }
         if (includeMemorySearch) {
             put(tool("search_chat_history", "只读检索当前角色仍是成员的旧聊天。适合用户问起较久以前的谈话、当前上下文没有答案时使用。App 会按用户设置返回命中消息前后 2–12 条对话，并提供精确日期时间。", JSONObject()
                 .put("type", "object")

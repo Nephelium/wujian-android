@@ -2,10 +2,10 @@ package com.jingjing.xinyu.domain.ai
 
 /** Input records are ordered by relevance. Never cut a record ID or let one section evict another. */
 object LocalContextBudget {
-    fun compose(entries: List<String>, states: List<String>, events: List<String>, maxCharacters: Int): String {
+    fun compose(entries: List<String>, states: List<String>, events: List<String>, maxCharacters: Int, journals: List<String> = emptyList(), notes: List<String> = emptyList(), ideas: List<String> = emptyList()): String {
         if (maxCharacters < 64) return ""
-        val sections = listOf("记录" to entries, "每日状态" to states, "日历" to events)
-        val weights = listOf(0.65, 0.15, 0.20)
+        val sections = listOf("已保存日记（非 AI 草稿）" to journals, "随手记与备忘" to notes, "灵感" to ideas, "其他记录与 AI 草稿（不可直接当作事实）" to entries, "每日状态" to states, "日历" to events)
+        val weights = listOf(0.30, 0.15, 0.10, 0.10, 0.10, 0.25)
         val activeWeight = sections.indices.filter { sections[it].second.isNotEmpty() }.sumOf { weights[it] }
         if (activeWeight == 0.0) return ""
         return buildString {

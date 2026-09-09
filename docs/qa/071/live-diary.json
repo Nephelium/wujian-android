@@ -1,0 +1,13 @@
+{
+  "model": "deepseek-v4.1-flash-expires-on-0910",
+  "referenceBudget": 12000,
+  "text": "2026年9月8日\n\n今天在星桥教室参加读书会，共十七个人。\n\n收到朋友寄来的蓝色明信片。想到把雨声和诗句做成声音书签。\n\n（草稿说明：当天记录只有这三条，读书会的具体内容、明信片上的字、以及声音书签的成形都没有写下来，所以留白。）",
+  "promptTokens": 2906,
+  "cachedTokens": 2432,
+  "oldDiaryReply": "找到了这篇日记，正文已完整读取（共 22 字，无更多内容）：\n\n**《旧日的桐桥教室》**（记录日期 2026-06-20，非 AI 草稿）\n\n> 旧日的桐桥教室\n> 桐桥教室当天来了二十三个人。\n\n所以那天来的是**二十三个人**。这是日记正文里唯一提到的人数，我没有做任何推测或补充。",
+  "readTools": [
+    "search_local_entries",
+    "search_local_entries",
+    "read_local_entry"
+  ]
+}

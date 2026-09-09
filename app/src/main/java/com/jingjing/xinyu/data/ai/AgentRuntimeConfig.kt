@@ -15,6 +15,8 @@ data class AgentRuntimeConfig(
     val canUseLocalTools: Boolean,
     val canSearchChatHistory: Boolean = true,
     val canUseAgentMemoryTools: Boolean = true,
+    val canReadLocalEntries: Boolean = false,
+    val historyMaxCharacters: Int = 6000,
 ) {
     fun validated(): AgentRuntimeConfig = apply {
         require(agentId.isNotBlank()) { "角色 ID 不能为空" }
@@ -22,6 +24,7 @@ data class AgentRuntimeConfig(
         require(baseUrl.startsWith("https://")) { "Base URL 必须使用 HTTPS" }
         require(model.isNotBlank()) { "模型名称不能为空" }
         require(!canUseLocalTools || agentId == PRIMARY_AGENT_ID) { "只有秋叶可以使用本地工具" }
+        require(!canReadLocalEntries || agentId == PRIMARY_AGENT_ID) { "只有秋叶可以读取本地记录" }
     }
 }
 
@@ -36,6 +39,7 @@ fun AgentProfile.toRuntimeConfig(systemPromptOverride: String = personaPrompt): 
         canUseLocalTools = canUseLocalTools,
         canSearchChatHistory = true,
         canUseAgentMemoryTools = true,
+        canReadLocalEntries = id == PRIMARY_AGENT_ID,
     )
 
 fun AppSettings.toPrimaryRuntimeConfig(): AgentRuntimeConfig = AgentRuntimeConfig(
@@ -48,4 +52,6 @@ fun AppSettings.toPrimaryRuntimeConfig(): AgentRuntimeConfig = AgentRuntimeConfi
     canUseLocalTools = true,
     canSearchChatHistory = true,
     canUseAgentMemoryTools = true,
+    canReadLocalEntries = true,
+    historyMaxCharacters = com.jingjing.xinyu.domain.ai.AiContextBudget(aiContextCharacters).history,
 )

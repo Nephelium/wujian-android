@@ -128,11 +128,14 @@ class DataSafetyTest {
         val result = AiToolExecutor(repo).execute(titleCall(entry, "备份标题"), PRIMARY_AGENT_ID)
         repo.saveConversationMessage(ConversationMessage("roundtrip-message", PRIMARY_CONVERSATION_ID,
             SenderKind.USER, null, "带图片的聊天", LocalDateTime.now(), listOf(image.path), userParticipated = true))
-        settings.update { it.copy(wallpaperPreferencesJson = WallpaperPreferencesCodec.encode(WallpaperPreferences("custom:test", library = listOf(UserWallpaper("test", "测试壁纸", image.path))))) }
+        settings.update { it.copy(aiContextCharacters = 24000, aiRecentDays = 30, wallpaperPreferencesJson = WallpaperPreferencesCodec.encode(WallpaperPreferences("custom:test", library = listOf(UserWallpaper("test", "测试壁纸", image.path))))) }
         val manager = BackupManager(context, db, settings)
         val file = File(context.cacheDir, "roundtrip-${UUID.randomUUID()}.zip")
         manager.exportTo(Uri.fromFile(file))
+        settings.update { it.copy(aiContextCharacters = 6000, aiRecentDays = 3) }
         manager.restore(manager.inspect(Uri.fromFile(file)))
+        assertEquals(24000, settings.settings.first().aiContextCharacters)
+        assertEquals(30, settings.settings.first().aiRecentDays)
         val chat = repo.getConversationHistory(PRIMARY_CONVERSATION_ID).single()
         assertEquals("roundtrip-message", chat.id)
         assertEquals("带图片的聊天", chat.text)
