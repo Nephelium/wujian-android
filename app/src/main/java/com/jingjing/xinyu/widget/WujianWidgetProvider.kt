@@ -16,6 +16,10 @@ import androidx.core.content.ContextCompat
 import com.jingjing.xinyu.MainActivity
 import com.jingjing.xinyu.R
 import com.jingjing.xinyu.WujianApplication
+import com.jingjing.xinyu.data.settings.AppSettings
+import com.jingjing.xinyu.data.settings.ThemePreference
+import com.jingjing.xinyu.data.settings.WallpaperPreferencesCodec
+import com.jingjing.xinyu.data.settings.effectiveWallpaperKey
 import com.jingjing.xinyu.domain.model.CalendarItem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -181,6 +185,7 @@ private suspend fun updateWidgets(
                 widgetId = widgetId,
                 events = events,
                 companionName = settings.companionName,
+                settings = settings,
                 compactProvider = compactProvider,
                 expandedLayout = expandedLayout,
                 widthDp = minWidth,
@@ -190,7 +195,7 @@ private suspend fun updateWidgets(
     }
 }
 
-private fun buildRemoteViews(
+internal fun buildRemoteViews(
     context: Context,
     widgetId: Int,
     events: List<CalendarItem>,
@@ -199,19 +204,27 @@ private fun buildRemoteViews(
     expandedLayout: Boolean,
     widthDp: Int,
     heightDp: Int,
+    settings: AppSettings = AppSettings(),
 ): RemoteViews = RemoteViews(context.packageName, if (expandedLayout) R.layout.widget_wujian else R.layout.widget_wujian_compact).apply {
-    val backgrounds = intArrayOf(
-        R.drawable.wujian_chat_01_dawn,
-        R.drawable.wujian_chat_02_day,
-        R.drawable.wujian_chat_03_dusk,
-        R.drawable.wujian_chat_04_night,
-        R.drawable.wujian_time_18_night_rain,
-    )
-    val backgroundIndex = (widgetId + LocalDate.now().dayOfYear + LocalDateTime.now().hour / 4).mod(backgrounds.size)
-    setImageViewBitmap(
-        R.id.widget_background_image,
-        createRoundedWidgetBackground(context, backgrounds[backgroundIndex], widthDp, heightDp),
-    )
+    val preferences = WallpaperPreferencesCodec.decode(settings.wallpaperPreferencesJson)
+    val key = effectiveWallpaperKey(preferences.widgetKey, preferences, LocalDateTime.now().toLocalTime())
+    val artwork = com.jingjing.xinyu.ui.components.wallpaperArtworkForKey(key)
+    val customPath = preferences.library.firstOrNull { "custom:${it.id}" == key }?.path
+    val systemDark = context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK == android.content.res.Configuration.UI_MODE_NIGHT_YES
+    val dark = settings.themePreference == ThemePreference.DARK || settings.themePreference == ThemePreference.SYSTEM && systemDark
+    setImageViewBitmap(R.id.widget_background_image,
+        createRoundedWidgetBackground(context, artwork.resource, widthDp, heightDp, customPath, dark, preferences.veilPercent))
+    val ink = android.graphics.Color.parseColor(if (dark) "#E5EDF8" else "#354358")
+    val accent = android.graphics.Color.parseColor(if (dark) "#C2CEF4" else "#586C94")
+    val contentIds = if (expandedLayout) listOf(R.id.widget_schedule_1, R.id.widget_schedule_2, R.id.widget_schedule_3)
+        else listOf(R.id.widget_schedule)
+    (contentIds + listOf(R.id.widget_quick_note, R.id.widget_calendar, R.id.widget_ai)).forEach { setTextColor(it, ink) }
+    listOf(R.id.widget_quick_note, R.id.widget_calendar, R.id.widget_ai).forEach { id ->
+        setInt(id, "setBackgroundResource", if (dark) R.drawable.widget_button_dark else R.drawable.widget_button_light)
+    }
+    setTextColor(R.id.widget_title, accent)
+    setTextViewText(R.id.widget_title, if (expandedLayout) "雾笺  ·  ${LocalDate.now().format(DateTimeFormatter.ofPattern("M月d日 EEEE", java.util.Locale.SIMPLIFIED_CHINESE))}"
+        else "雾笺 · ${LocalDate.now().format(DateTimeFormatter.ofPattern("M.d"))}")
     if (!expandedLayout) {
         val item = events.firstOrNull()
         setTextViewText(R.id.widget_schedule, (if (item?.isCompleted == true) "☑ " else "☐ ") + formatWidgetSchedule(item, LocalDateTime.now()))
@@ -233,7 +246,7 @@ private fun buildRemoteViews(
             setTextViewText(R.id.widget_schedule_1, "☐ 接下来没有日程")
         }
     }
-    setTextViewText(R.id.widget_ai, if (expandedLayout) "✦ ${companionName.ifBlank { "秋叶" }.take(6)}" else "秋")
+    setTextViewText(R.id.widget_ai, if (expandedLayout) "✦ ${companionName.ifBlank { "秋叶" }.take(6)}" else companionName.ifBlank { "秋叶" }.take(1))
     setOnClickPendingIntent(R.id.widget_root, launchAppIntent(context, WujianWidgetProvider.TARGET_HOME, widgetId * 10))
     setOnClickPendingIntent(R.id.widget_quick_note, composerIntent(context, WidgetComposerActivity.MODE_NOTE, widgetId, widgetId * 10 + 1))
     setOnClickPendingIntent(R.id.widget_calendar, composerIntent(context, WidgetComposerActivity.MODE_EVENT, widgetId, widgetId * 10 + 2))
@@ -254,7 +267,8 @@ internal fun selectWidgetSchedules(items: List<CalendarItem>, today: LocalDate):
 internal fun shouldUseExpandedWidgetLayout(compactProvider: Boolean, minWidthDp: Int): Boolean =
     !compactProvider || minWidthDp >= EXPANDED_MIN_WIDTH_DP
 
-private fun createRoundedWidgetBackground(context: Context, drawableRes: Int, widthDp: Int, heightDp: Int): Bitmap {
+private fun createRoundedWidgetBackground(context: Context, drawableRes: Int, widthDp: Int, heightDp: Int,
+    customPath: String?, dark: Boolean, veilPercent: Int): Bitmap {
     val density = context.resources.displayMetrics.density
     val width = (widthDp.coerceAtLeast(COMPACT_DEFAULT_WIDTH_DP) * density).toInt().coerceAtMost(900)
     val height = (heightDp.coerceAtLeast(90) * density).toInt().coerceAtMost(500)
@@ -262,7 +276,10 @@ private fun createRoundedWidgetBackground(context: Context, drawableRes: Int, wi
     val canvas = Canvas(bitmap)
     val radius = 24f * density
     canvas.clipPath(Path().apply { addRoundRect(RectF(0f, 0f, width.toFloat(), height.toFloat()), radius, radius, Path.Direction.CW) })
-    ContextCompat.getDrawable(context, drawableRes)?.mutate()?.let { drawable ->
+    val custom = customPath?.let { com.jingjing.xinyu.data.decodeSampledBitmap(it, 1200) }
+    val drawable = if (custom != null) android.graphics.drawable.BitmapDrawable(context.resources, custom)
+        else ContextCompat.getDrawable(context, drawableRes)?.mutate()
+    drawable?.let { drawable ->
         val intrinsicWidth = drawable.intrinsicWidth.coerceAtLeast(1)
         val intrinsicHeight = drawable.intrinsicHeight.coerceAtLeast(1)
         val scale = maxOf(width.toFloat() / intrinsicWidth, height.toFloat() / intrinsicHeight)
@@ -273,6 +290,9 @@ private fun createRoundedWidgetBackground(context: Context, drawableRes: Int, wi
         drawable.setBounds(left, top, left + drawnWidth, top + drawnHeight)
         drawable.draw(canvas)
     }
+    custom?.recycle()
+    val alpha = maxOf(if (dark) 76 else 58, veilPercent).coerceIn(0, 100) * 255 / 100
+    canvas.drawColor(if (dark) android.graphics.Color.argb(alpha, 29, 38, 53) else android.graphics.Color.argb(alpha, 244, 247, 251))
     return bitmap
 }
 

@@ -15,12 +15,16 @@ import com.jingjing.xinyu.data.local.ConversationMemberEntity
 import com.jingjing.xinyu.data.local.DailyStateEntity
 import com.jingjing.xinyu.data.local.EntryEntity
 import com.jingjing.xinyu.data.local.WujianDatabase
+import com.jingjing.xinyu.data.settings.WallpaperPreferencesCodec
 import com.jingjing.xinyu.data.settings.AiProvider
 import com.jingjing.xinyu.data.settings.AppSettings
 import com.jingjing.xinyu.data.settings.SettingsRepository
 import com.jingjing.xinyu.domain.model.RichDocumentCodec
 import com.jingjing.xinyu.domain.chat.PRIMARY_AGENT_ID
 import com.jingjing.xinyu.domain.chat.PRIMARY_CONVERSATION_ID
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.CancellationException
+import com.jingjing.xinyu.data.local.toDomain
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -63,6 +67,7 @@ class BackupManager(
     private val context: Context,
     private val database: WujianDatabase,
     private val settingsRepository: SettingsRepository,
+    private val settingsWriter: suspend (AppSettings) -> Unit = { settingsRepository.replace(it) },
 ) {
     suspend fun exportTo(uri: Uri): BackupResult = withContext(Dispatchers.IO) {
         val output = context.contentResolver.openOutputStream(uri, "w")
@@ -87,7 +92,7 @@ class BackupManager(
         require(preview == candidate.preview) { "备份文件在确认期间发生了变化" }
 
         val preRestoreFolder = File(context.filesDir, "backups").apply { mkdirs() }
-        val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+        val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS")) + "-${UUID.randomUUID().toString().take(8)}"
         val preRestore = File(preRestoreFolder, "pre-restore-$stamp.wujian-backup")
         FileOutputStream(preRestore).use { writeBackup(ZipOutputStream(it)) }
 
@@ -131,55 +136,67 @@ class BackupManager(
                 val path = pathMap[entity.localPath] ?: return@mapNotNull null
                 entity.copy(localPath = path)
             }
-            val actions = data.getJSONArray("aiActions").mapObjects(::actionFromJson)
+            val actions = data.getJSONArray("aiActions").mapObjects(::actionFromJson).map { action ->
+                action.copy(beforeJson = remapSnapshot(action.beforeJson, pathMap), afterJson = remapSnapshot(action.afterJson, pathMap))
+            }
             val memories = (data.optJSONArray("agentMemories") ?: JSONArray()).mapObjects(::agentMemoryFromJson)
 
-            database.withTransaction {
-                database.attachmentDao().deleteAll()
-                database.aiActionLogDao().deleteAll()
-                database.autonomousSessionDao().deleteAll()
-                database.conversationMemberDao().deleteAll()
-                database.conversationDao().deleteAllNonPrimary()
-                database.agentMemoryDao().deleteAll()
-                database.agentDao().deleteAllStandard()
-                database.chatMessageDao().deleteAll()
-                database.calendarItemDao().deleteAll()
-                database.dailyStateDao().deleteAll()
-                database.entryDao().deleteAll()
-                database.entryDao().upsertAll(entries)
-                database.dailyStateDao().upsertAll(states)
-                database.calendarItemDao().upsertAll(calendar)
-                database.chatMessageDao().upsertAll(chats)
-                if (agents.isNotEmpty()) database.agentDao().upsertAll(agents)
-                if (conversations.isNotEmpty()) database.conversationDao().upsertAll(conversations)
-                if (members.isNotEmpty()) {
-                    database.conversationMemberDao().upsertAll(members)
-                } else {
-                    database.conversationMemberDao().upsert(
-                        ConversationMemberEntity(
-                            conversationId = PRIMARY_CONVERSATION_ID,
-                            agentId = PRIMARY_AGENT_ID,
-                            sortOrder = 0,
-                            joinedAt = LocalDateTime.now().toString(),
-                        ),
-                    )
+            val previousSettings = settingsRepository.settings.first()
+            val settingsJson = JSONObject(zip.getInputStream(requireNotNull(zip.getEntry(SETTINGS_FILE))).bufferedReader().readText())
+            val parsedSettings = settingsFromJson(settingsJson)
+            val restoredSettings = parsedSettings.copy(
+                userAvatarPath = pathMap[parsedSettings.userAvatarPath] ?: parsedSettings.userAvatarPath,
+                companionAvatarPath = pathMap[parsedSettings.companionAvatarPath] ?: parsedSettings.companionAvatarPath,
+                wallpaperPreferencesJson = WallpaperPreferencesCodec.remap(parsedSettings.wallpaperPreferencesJson, pathMap),
+            )
+            var settingsAttempted = false
+            try {
+                withContext(NonCancellable) {
+                    database.withTransaction {
+                        database.attachmentDao().deleteAll()
+                        database.aiActionLogDao().deleteAll()
+                        database.autonomousSessionDao().deleteAll()
+                        database.conversationMemberDao().deleteAll()
+                        database.conversationDao().deleteAllNonPrimary()
+                        database.agentMemoryDao().deleteAll()
+                        database.agentDao().deleteAllStandard()
+                        database.chatMessageDao().deleteAll()
+                        database.calendarItemDao().deleteAll()
+                        database.dailyStateDao().deleteAll()
+                        database.entryDao().deleteAll()
+                        database.entryDao().upsertAll(entries)
+                        database.dailyStateDao().upsertAll(states)
+                        database.calendarItemDao().upsertAll(calendar)
+                        database.chatMessageDao().upsertAll(chats)
+                        if (agents.isNotEmpty()) database.agentDao().upsertAll(agents)
+                        if (conversations.isNotEmpty()) database.conversationDao().upsertAll(conversations)
+                        if (members.isNotEmpty()) {
+                            database.conversationMemberDao().upsertAll(members)
+                        } else {
+                            database.conversationMemberDao().upsert(
+                                ConversationMemberEntity(
+                                    conversationId = PRIMARY_CONVERSATION_ID,
+                                    agentId = PRIMARY_AGENT_ID,
+                                    sortOrder = 0,
+                                    joinedAt = LocalDateTime.now().toString(),
+                                ),
+                            )
+                        }
+                        if (sessions.isNotEmpty()) database.autonomousSessionDao().upsertAll(sessions)
+                        database.attachmentDao().upsertAll(attachments)
+                        database.aiActionLogDao().upsertAll(actions)
+                        if (memories.isNotEmpty()) database.agentMemoryDao().upsertAll(memories)
+                        settingsAttempted = true
+                        settingsWriter(restoredSettings)
+                    }
                 }
-                if (sessions.isNotEmpty()) database.autonomousSessionDao().upsertAll(sessions)
-                database.attachmentDao().upsertAll(attachments)
-                database.aiActionLogDao().upsertAll(actions)
-                if (memories.isNotEmpty()) database.agentMemoryDao().upsertAll(memories)
-            }
-
-            val settingsEntry = zip.getEntry(SETTINGS_FILE)
-            if (settingsEntry != null) {
-                val settingsJson = JSONObject(zip.getInputStream(settingsEntry).bufferedReader().readText())
-                val restoredSettings = settingsFromJson(settingsJson)
-                settingsRepository.replace(
-                    restoredSettings.copy(
-                        userAvatarPath = restoredSettings.userAvatarPath.let { pathMap[it] ?: it },
-                        companionAvatarPath = restoredSettings.companionAvatarPath.let { pathMap[it] ?: it },
-                    ),
-                )
+            } catch (error: Throwable) {
+                val compensation = if (settingsAttempted) withContext(NonCancellable) {
+                    runCatching { settingsWriter(previousSettings) }
+                } else Result.success(Unit)
+                val state = if (compensation.isSuccess) "数据库已回滚，设置已保留"
+                    else "数据库已回滚，但设置恢复失败；请使用恢复前快照"
+                throw IllegalStateException("$state；恢复前快照：${preRestore.absolutePath}；${error.message.orEmpty()}", error)
             }
         }
         BackupResult(
@@ -206,7 +223,8 @@ class BackupManager(
         }
         val settings = settingsRepository.settings.first()
         val attachmentFiles = snapshot.attachments.mapNotNull { entity ->
-            val file = File(entity.localPath).takeIf(File::isFile) ?: return@mapNotNull null
+            val file = File(entity.localPath)
+            require(file.isFile) { "附件缺失，未生成不完整备份：${entity.displayName}" }
             val archiveName = "attachments/${entity.id}-${file.name}"
             AttachmentFile(entity.localPath, archiveName, file)
         }.toMutableList().apply {
@@ -220,6 +238,27 @@ class BackupManager(
                 }
             }
         }
+        WallpaperPreferencesCodec.decode(settings.wallpaperPreferencesJson).library.forEach { wallpaper ->
+            val file = File(wallpaper.path)
+            require(file.isFile) { "自定义壁纸缺失，未生成不完整备份" }
+            if (attachmentFiles.none { it.originalPath == wallpaper.path }) {
+                attachmentFiles.add(AttachmentFile(wallpaper.path, "attachments/wallpaper-${wallpaper.id}-${file.name}", file))
+            }
+        }
+        snapshot.actions.forEachIndexed { actionIndex, action ->
+            listOfNotNull(action.beforeJson, action.afterJson).forEachIndexed { snapshotIndex, value ->
+                val json = runCatching { JSONObject(value) }.getOrNull()
+                val documentJson = json?.optString("documentJson").orEmpty()
+                if (documentJson.isNotBlank()) {
+                    RichDocumentCodec.decode(documentJson).blocks.mapNotNull { it.imagePath }.forEachIndexed { imageIndex, path ->
+                        val file = File(path)
+                        if (file.isFile && attachmentFiles.none { it.originalPath == path }) {
+                            attachmentFiles.add(AttachmentFile(path, "attachments/undo-$actionIndex-$snapshotIndex-$imageIndex-${file.name}", file))
+                        }
+                    }
+                }
+            }
+        }
         val dataBytes = snapshot.toJson(attachmentFiles).toString().toByteArray(Charsets.UTF_8)
         val settingsBytes = settingsToJson(settings).toString().toByteArray(Charsets.UTF_8)
         val fileDescriptors = buildList {
@@ -230,7 +269,7 @@ class BackupManager(
         val manifest = JSONObject()
             .put("formatVersion", FORMAT_VERSION)
             .put("createdAt", LocalDateTime.now().toString())
-            .put("appVersion", "0.6.4")
+            .put("appVersion", com.jingjing.xinyu.BuildConfig.VERSION_NAME)
             .put("apiKeyIncluded", false)
             .put("files", JSONArray().apply {
                 fileDescriptors.forEach { descriptor ->
@@ -257,6 +296,8 @@ class BackupManager(
             require(manifest.optInt("formatVersion") in 1..FORMAT_VERSION) { "不支持的备份版本" }
             require(!manifest.optBoolean("apiKeyIncluded")) { "备份格式异常" }
             val files = manifest.getJSONArray("files")
+            val names = (0 until files.length()).map { files.getJSONObject(it).getString("name") }
+            require(names.distinct().size == names.size && DATA_FILE in names && SETTINGS_FILE in names) { "备份清单缺少必要文件或存在重复文件" }
             for (index in 0 until files.length()) {
                 val descriptor = files.getJSONObject(index)
                 val entry = zip.getEntry(descriptor.getString("name")) ?: error("备份缺少 ${descriptor.getString("name")}")
@@ -265,6 +306,21 @@ class BackupManager(
                 require(hash == descriptor.getString("sha256")) { "文件校验失败：${entry.name}" }
             }
             val data = JSONObject(zip.getInputStream(requireNotNull(zip.getEntry(DATA_FILE))).bufferedReader().readText())
+            // Hashes prove byte integrity; domain validation must also finish before any replacement.
+            data.getJSONArray("entries").mapObjects(::entryFromJson).forEach { it.toDomain() }
+            data.getJSONArray("dailyStates").mapObjects(::stateFromJson).forEach { it.toDomain() }
+            data.getJSONArray("calendarItems").mapObjects(::calendarFromJson).forEach { it.toDomain() }
+            data.getJSONArray("chatMessages").mapObjects(::chatFromJson).forEach { it.toDomain() }
+            data.getJSONArray("attachments").mapObjects(::attachmentFromJson)
+            data.getJSONArray("aiActions").mapObjects(::actionFromJson)
+            (data.optJSONArray("agents") ?: JSONArray()).mapObjects(::agentFromJson).forEach { it.toDomain() }
+            (data.optJSONArray("conversations") ?: JSONArray()).mapObjects(::conversationFromJson).forEach { it.toDomain() }
+            (data.optJSONArray("agentMemories") ?: JSONArray()).mapObjects(::agentMemoryFromJson).forEach { it.toDomain() }
+            val attachmentFiles = data.getJSONArray("attachmentFiles")
+            for (index in 0 until attachmentFiles.length()) {
+                require(attachmentFiles.getJSONObject(index).getString("archiveName") in names) { "附件未纳入校验清单" }
+            }
+            settingsFromJson(JSONObject(zip.getInputStream(requireNotNull(zip.getEntry(SETTINGS_FILE))).bufferedReader().readText()))
             return BackupPreview(
                 createdAt = manifest.getString("createdAt"),
                 entries = data.getJSONArray("entries").length(),
@@ -446,6 +502,8 @@ private fun settingsToJson(value: AppSettings): JSONObject = JSONObject()
     .put("quietStart", value.quietStart).put("quietEnd", value.quietEnd)
     .put("journalGenerationEnabled", value.journalGenerationEnabled)
     .put("proactiveChatEnabled", value.proactiveChatEnabled)
+    .put("adaptiveProactiveEnabled", value.adaptiveProactiveEnabled)
+    .put("wallpaperPreferencesJson", value.wallpaperPreferencesJson)
     .put("proactiveMinimumIntervalMinutes", value.proactiveMinimumIntervalMinutes)
     .put("proactiveMaxMessages", value.proactiveMaxMessages)
     .put("chatRecallContextRadius", value.chatRecallContextRadius)
@@ -465,6 +523,8 @@ private fun settingsFromJson(o: JSONObject): AppSettings = AppSettings(
     quietStart = o.optString("quietStart", "01:00"), quietEnd = o.optString("quietEnd", "11:00"),
     journalGenerationEnabled = o.optBoolean("journalGenerationEnabled", true),
     proactiveChatEnabled = o.optBoolean("proactiveChatEnabled", false),
+    adaptiveProactiveEnabled = o.optBoolean("adaptiveProactiveEnabled", true),
+    wallpaperPreferencesJson = o.optString("wallpaperPreferencesJson", "{}"),
     proactiveMinimumIntervalMinutes = o.optInt("proactiveMinimumIntervalMinutes", 120).coerceAtLeast(120),
     proactiveMaxMessages = o.optInt("proactiveMaxMessages", 10).coerceIn(1, 20),
     chatRecallContextRadius = o.optInt("chatRecallContextRadius", 5).coerceIn(2, 12),
@@ -483,4 +543,16 @@ private fun remapPathArray(value: String, pathMap: Map<String, String>): String 
             put(pathMap[old] ?: old)
         }
     }.toString()
+}
+
+private fun remapSnapshot(value: String?, paths: Map<String, String>): String? {
+    if (value == null) return null
+    val source = runCatching { JSONObject(value) }.getOrNull() ?: return value
+    if (source.has("documentJson")) {
+        val document = RichDocumentCodec.decode(source.getString("documentJson"), source.optString("plainText"))
+        source.put("documentJson", RichDocumentCodec.encode(document.copy(
+            blocks = document.blocks.map { it.copy(imagePath = it.imagePath?.let { path -> paths[path] ?: path }) },
+        )))
+    }
+    return source.toString()
 }

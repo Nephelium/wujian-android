@@ -124,7 +124,7 @@ fun FunctionalHomeScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(androidx.compose.ui.graphics.Color.Transparent)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 18.dp),
     ) {
@@ -134,9 +134,9 @@ fun FunctionalHomeScreen(
             trailing = {
                 IconButton(
                     onClick = onOpenSettings,
-                    modifier = Modifier.size(44.dp).background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
+                    modifier = Modifier.size(48.dp).background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
                 ) {
-                    Icon(Icons.Filled.Settings, contentDescription = "设置", tint = InkBlue)
+                    Icon(Icons.Filled.Settings, contentDescription = "设置", tint = MaterialTheme.colorScheme.primary)
                 }
             },
         )
@@ -148,18 +148,13 @@ fun FunctionalHomeScreen(
                 .clip(RoundedCornerShape(24.dp))
                 .clickable(onClick = onOpenCompanion),
         ) {
-            Image(
-                painter = painterResource(heroArtwork.drawableRes),
-                contentDescription = "雾笺陪伴插画",
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop,
-            )
+            com.jingjing.xinyu.ui.components.WallpaperImage(modifier = Modifier.fillMaxSize())
             Surface(
-                modifier = Modifier.align(Alignment.TopEnd).padding(10.dp).clickable(onClick = heroArtwork.showNext),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
-                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.align(Alignment.TopStart).padding(16.dp),
+                color = MaterialTheme.colorScheme.surface.copy(alpha = .86f),
+                shape = RoundedCornerShape(10.dp),
             ) {
-                Text("${heroArtwork.period.label} · 换一张", modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp), style = MaterialTheme.typography.labelMedium)
+                Text("留一点光，给今天", Modifier.padding(horizontal = 12.dp, vertical = 7.dp), style = MaterialTheme.typography.labelMedium)
             }
             Surface(
                 modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(12.dp),
@@ -217,35 +212,14 @@ fun FunctionalHomeScreen(
         Spacer(Modifier.height(26.dp))
         SectionLabel(text = "今天的内心天气", action = "点按修改")
         Spacer(Modifier.height(12.dp))
-        SoftCard(
-            modifier = Modifier.fillMaxWidth().clickable { showStateEditor = true },
-            containerColor = MaterialTheme.colorScheme.surface,
-        ) {
-            if (todayState == null) {
-                Text("还没有记录今天的状态", style = MaterialTheme.typography.titleMedium)
+        if (todayState == null) {
+            SoftCard(Modifier.fillMaxWidth().clickable { showStateEditor = true }, MaterialTheme.colorScheme.surface) {
+                Text("此刻的你，是什么天气？", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(6.dp))
-                Text("点这里留下心情、精力、压力与社交意愿。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    MoodHalo(symbol = moodSymbol(todayState.mood), modifier = Modifier.size(62.dp))
-                    Spacer(Modifier.size(14.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(moodLabel(todayState.mood), style = MaterialTheme.typography.titleLarge)
-                        Text("心情 ${todayState.mood.asSigned()} / 3", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    StatusPill("自己记录", color = SageMist)
-                }
-                Spacer(Modifier.height(16.dp))
-                MetricLine("精力", todayState.energy, color = Sage)
-                Spacer(Modifier.height(11.dp))
-                MetricLine("压力", todayState.stress, color = MaterialTheme.colorScheme.tertiary)
-                Spacer(Modifier.height(11.dp))
-                MetricLine("社交意愿", todayState.social, color = MaterialTheme.colorScheme.primary)
-                if (todayState.note.isNotBlank()) {
-                    Spacer(Modifier.height(12.dp))
-                    Text(todayState.note, style = MaterialTheme.typography.bodyMedium)
-                }
+                Text("留一个心情，也听听身体与内心的声音。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+        } else {
+            com.jingjing.xinyu.ui.components.InnerWeatherCard(todayState, Modifier.fillMaxWidth().clickable { showStateEditor = true })
         }
 
         Spacer(Modifier.height(26.dp))

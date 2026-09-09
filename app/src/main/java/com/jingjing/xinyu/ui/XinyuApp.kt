@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.isImeVisible
@@ -22,6 +23,12 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.jingjing.xinyu.data.settings.WallpaperPreferencesCodec
+import com.jingjing.xinyu.ui.components.LocalWallpaperPreferences
+import com.jingjing.xinyu.ui.components.WallpaperCanvas
+import com.jingjing.xinyu.ui.settings.WallpaperScreen
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -57,6 +64,8 @@ fun XinyuApp(
     launchTarget: String? = null,
     onLaunchTargetConsumed: () -> Unit = {},
 ) {
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val wallpapers = androidx.compose.runtime.remember(settings.wallpaperPreferencesJson) { WallpaperPreferencesCodec.decode(settings.wallpaperPreferencesJson) }
     val navController = rememberNavController()
     val snackbarHostState = androidx.compose.runtime.remember { SnackbarHostState() }
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -101,8 +110,11 @@ fun XinyuApp(
         }
     }
 
+    CompositionLocalProvider(LocalWallpaperPreferences provides wallpapers) {
+    WallpaperCanvas(veil = .90f, modifier = Modifier.fillMaxSize()) {
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = androidx.compose.ui.graphics.Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onBackground,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
             if (showBottomBarWithoutIme) {
@@ -116,13 +128,13 @@ fun XinyuApp(
                         modifier = Modifier.fillMaxWidth(),
                         color = MaterialTheme.colorScheme.surface,
                         contentColor = MaterialTheme.colorScheme.onSurface,
-                        shape = RoundedCornerShape(26.dp),
-                        shadowElevation = 5.dp,
+                        shape = RoundedCornerShape(24.dp),
+                        shadowElevation = 0.dp,
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(64.dp)
+                                .height(68.dp)
                                 .padding(horizontal = 6.dp, vertical = 5.dp),
                             horizontalArrangement = Arrangement.spacedBy(2.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -224,6 +236,7 @@ fun XinyuApp(
                     conversationId = requireNotNull(entry.arguments?.getString("conversationId")),
                     viewModel = viewModel,
                     onBack = { navController.popBackStack() },
+                    onOpenWallpapers = { navController.navigate("wallpapers?conversationId=${entry.arguments?.getString("conversationId")}") },
                 )
             }
             composable(
@@ -242,8 +255,11 @@ fun XinyuApp(
                     onBack = { navController.popBackStack() },
                 )
             }
+            composable("wallpapers?conversationId={conversationId}", arguments = listOf(navArgument("conversationId") { type = NavType.StringType; nullable = true; defaultValue = null })) { entry ->
+                WallpaperScreen(viewModel, entry.arguments?.getString("conversationId")) { navController.popBackStack() }
+            }
             composable(AppDestination.Settings.route) {
-                FunctionalSettingsScreen(viewModel = viewModel, onBack = { navController.popBackStack() })
+                FunctionalSettingsScreen(viewModel = viewModel, onBack = { navController.popBackStack() }, onOpenWallpapers = { navController.navigate("wallpapers") })
             }
             composable(
                 route = AppDestination.AgentMemory.route,
@@ -256,5 +272,7 @@ fun XinyuApp(
                 )
             }
         }
+    }
+    }
     }
 }

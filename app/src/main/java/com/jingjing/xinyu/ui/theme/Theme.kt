@@ -1,5 +1,6 @@
 package com.jingjing.xinyu.ui.theme
 
+import androidx.compose.ui.unit.dp
 import android.app.Activity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
@@ -15,8 +16,8 @@ import com.jingjing.xinyu.data.settings.ThemePreference
 private val LightColors = lightColorScheme(
     primary = InkBlue,
     onPrimary = Paper,
-    primaryContainer = MoonMist,
-    onPrimaryContainer = InkBlue,
+    primaryContainer = SkyMist,
+    onPrimaryContainer = DuskDeep,
     secondary = Sage,
     onSecondary = Paper,
     secondaryContainer = SageMist,
@@ -31,7 +32,16 @@ private val LightColors = lightColorScheme(
     onSurface = Ink,
     surfaceVariant = PaperWarm,
     onSurfaceVariant = InkSoft,
-    outline = ColorTokens.outlineLight,
+    outline = InkSoft,
+    outlineVariant = Hairline,
+    surfaceContainerLowest = PaperWhite,
+    surfaceContainerLow = Paper,
+    surfaceContainer = PaperWarm,
+    surfaceContainerHigh = LavenderMist,
+    surfaceContainerHighest = SkyMist,
+    error = androidx.compose.ui.graphics.Color(0xFFAD4F65),
+    errorContainer = RoseMist,
+    onErrorContainer = androidx.compose.ui.graphics.Color(0xFF713449),
 )
 
 private val DarkColors = darkColorScheme(
@@ -54,6 +64,15 @@ private val DarkColors = darkColorScheme(
     surfaceVariant = NightSurfaceHigh,
     onSurfaceVariant = NightInkSoft,
     outline = ColorTokens.outlineDark,
+    outlineVariant = androidx.compose.ui.graphics.Color(0xFF44526A),
+    surfaceContainerLowest = Night,
+    surfaceContainerLow = NightSurface,
+    surfaceContainer = NightSurface,
+    surfaceContainerHigh = NightSurfaceHigh,
+    surfaceContainerHighest = androidx.compose.ui.graphics.Color(0xFF404D63),
+    error = androidx.compose.ui.graphics.Color(0xFFF1B5C1),
+    errorContainer = ColorTokens.roseDark,
+    onErrorContainer = NightInk,
 )
 
 private object ColorTokens {
@@ -93,6 +112,12 @@ fun XinyuTheme(
     MaterialTheme(
         colorScheme = colorScheme,
         typography = WujianTypography,
+        shapes = androidx.compose.material3.Shapes(
+            small = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+            medium = androidx.compose.foundation.shape.RoundedCornerShape(18.dp),
+            large = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
+            extraLarge = androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+        ),
         content = content,
     )
 }

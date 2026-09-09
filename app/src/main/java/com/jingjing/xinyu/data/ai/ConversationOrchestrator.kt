@@ -3,6 +3,7 @@ package com.jingjing.xinyu.data.ai
 import com.jingjing.xinyu.data.WujianRepository
 import com.jingjing.xinyu.data.settings.SecretStore
 import com.jingjing.xinyu.data.settings.SettingsRepository
+import com.jingjing.xinyu.domain.chat.AdaptiveProactivePolicy
 import com.jingjing.xinyu.domain.chat.AgentProfile
 import com.jingjing.xinyu.domain.chat.AgentTurnDecision
 import com.jingjing.xinyu.domain.chat.AgentTurnParser
@@ -48,16 +49,30 @@ class ConversationOrchestrator(
 ) {
     private val messageSubmissionLocks = ConcurrentHashMap<String, Mutex>()
 
+    private val activeUserTurns = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+
     suspend fun sendUserMessage(
+        conversationId: String, text: String, attachmentPaths: List<String> = emptyList(),
+        onPersisted: (() -> Unit)? = null, retryOnly: Boolean = false,
+    ): ConversationSendResult {
+        val active = activeUserTurns.getOrPut(conversationId) { java.util.concurrent.atomic.AtomicInteger() }
+        active.incrementAndGet()
+        try { return performUserMessage(conversationId, text, attachmentPaths, onPersisted, retryOnly) }
+        finally { active.decrementAndGet() }
+    }
+
+    private suspend fun performUserMessage(
         conversationId: String,
         text: String,
         attachmentPaths: List<String> = emptyList(),
+        onPersisted: (() -> Unit)? = null,
+        retryOnly: Boolean = false,
     ): ConversationSendResult {
         val conversation = requireNotNull(repository.getConversation(conversationId)) { "会话不存在" }
         val now = LocalDateTime.now()
         messageSubmissionLocks.getOrPut(conversationId) { Mutex() }.withLock {
             val previous = repository.getConversationHistory(conversationId, limit = 1).lastOrNull()
-            if (!UserMessageSubmissionPolicy.isAccidentalDuplicate(previous, text, attachmentPaths, now)) {
+            if (!retryOnly && !UserMessageSubmissionPolicy.isAccidentalDuplicate(previous, text, attachmentPaths, now)) {
                 repository.saveConversationMessage(
                     ConversationMessage(
                         id = UUID.randomUUID().toString(),
@@ -72,6 +87,7 @@ class ConversationOrchestrator(
                 )
             }
         }
+        onPersisted?.invoke()
         delay(USER_MESSAGE_SETTLE_MILLIS)
         val agents = repository.getConversationAgents(conversationId).filter { it.enabled }
         require(agents.isNotEmpty()) { "当前会话里没有可用角色" }
@@ -381,7 +397,7 @@ class ConversationOrchestrator(
         turn.toolResults.forEach { result ->
             repository.saveConversationMessage(
                 ConversationMessage(
-                    id = UUID.randomUUID().toString(),
+                    id = result.logId?.let { "ai-action-$it" } ?: UUID.randomUUID().toString(),
                     conversationId = conversation.id,
                     senderKind = SenderKind.SYSTEM,
                     senderId = null,
@@ -397,10 +413,22 @@ class ConversationOrchestrator(
 
     suspend fun runDueAutonomous(now: LocalDateTime = LocalDateTime.now()): Int {
         val settings = settingsRepository.settings.first()
-        if (!settings.proactiveChatEnabled) return 0
+        if (!settings.proactiveChatEnabled || settings.companionMode == com.jingjing.xinyu.data.settings.CompanionMode.QUIET) return 0
+        val time = now.toLocalTime()
+        val start = runCatching { java.time.LocalTime.parse(settings.quietStart) }.getOrDefault(java.time.LocalTime.of(1, 0))
+        val end = runCatching { java.time.LocalTime.parse(settings.quietEnd) }.getOrDefault(java.time.LocalTime.of(11, 0))
+        val quiet = if (start < end) time >= start && time < end else start == end || time >= start || time < end
+        if (settings.quietHoursEnabled && quiet) return 0
         var generated = 0
         repository.getProactiveCandidates(now).forEach { conversation ->
-            if (!conversation.proactiveEnabled) return@forEach
+            if (!conversation.proactiveEnabled || (activeUserTurns[conversation.id]?.get() ?: 0) > 0) return@forEach
+            val engagement = repository.chatEngagement(conversation.id, now)
+            val eligible = AdaptiveProactivePolicy.eligibleAt(engagement, now,
+                maxOf(settings.proactiveMinimumIntervalMinutes, conversation.minimumSilenceMinutes), settings.adaptiveProactiveEnabled)
+            if (eligible > now) {
+                repository.scheduleNextProactive(conversation.id, eligible)
+                return@forEach
+            }
             generated += when (conversation.type) {
                 ConversationType.DIRECT -> runDirectProactiveTurn(conversation, now)
                 ConversationType.GROUP -> runAutonomousSession(conversation, now)
@@ -655,9 +683,15 @@ class ConversationOrchestrator(
                 currentDateTime = currentTime.toLocalDateTime(),
                 timeZoneId = currentTime.zone.id,
             )
-        val prompt = PromptComposer.composeStable(agent)
+        val prompt = PromptComposer.composeStable(agent) + if (agent.isPrimary) {
+            "\n\n【用户选择的陪伴距离】${settings.companionMode.displayName}：${settings.companionMode.guidance}"
+        } else ""
         val conversationPrompt = PromptComposer.composeConversation(agent, promptContext)
-        val runtimePrompt = PromptComposer.composeRuntime(agent, promptContext)
+        val engagement = if (proactiveTurn) repository.chatEngagement(conversation.id, currentTime.toLocalDateTime()) else null
+        val runtimePrompt = PromptComposer.composeRuntime(agent, promptContext) + if (engagement != null) {
+            "\n用户上次在此会话发言：${engagement.lastUserAt ?: "尚无"}；最近七天在 ${engagement.recentActiveDays} 天里发了 ${engagement.recentUserMessages} 条消息。" +
+                "长时间未见时只留一句轻巧、无负担的话，不质问、不催促，也不要求解释离开的原因；之前主动消息未被回应时不要重复同一个问题。"
+        } else ""
         val config = agent.toRuntimeConfig(prompt).copy(
             canUseLocalTools = allowTools && agent.id == PRIMARY_AGENT_ID,
             canSearchChatHistory = true,
@@ -715,9 +749,11 @@ class ConversationOrchestrator(
         val lastAgentId: String?,
     )
 
-    private fun nextEligibleAt(conversation: Conversation, from: LocalDateTime): LocalDateTime {
-        val minimum = conversation.minimumSilenceMinutes.coerceAtLeast(120)
-        return from.plusMinutes(minimum.toLong())
+    private suspend fun nextEligibleAt(conversation: Conversation, from: LocalDateTime): LocalDateTime {
+        val settings = settingsRepository.settings.first()
+        val engagement = repository.chatEngagement(conversation.id, from)
+        return from.plusMinutes(AdaptiveProactivePolicy.intervalMinutes(engagement, from,
+            maxOf(settings.proactiveMinimumIntervalMinutes, conversation.minimumSilenceMinutes), settings.adaptiveProactiveEnabled))
     }
 
     private companion object {

@@ -17,12 +17,17 @@ internal object AiTransportPolicy {
         "[附件状态：这条历史消息曾附有图片，但本轮没有提供图像内容。除非用户当前正在追问该图，否则不要反复提及。]"
 
     fun imageInputCapability(baseUrl: String, model: String): ImageInputCapability {
-        val officialDeepSeek = baseUrl.contains("api.deepseek.com", ignoreCase = true)
-        if (officialDeepSeek && model.startsWith("deepseek-", ignoreCase = true)) {
-            return ImageInputCapability.UNSUPPORTED
+        if (!isOfficialDeepSeek(baseUrl)) return ImageInputCapability.UNKNOWN
+        return when (model.lowercase(Locale.ROOT)) {
+            com.jingjing.xinyu.data.settings.DEEPSEEK_V41_MODEL, "deepseek-v4-flash-vision-exp" -> ImageInputCapability.SUPPORTED
+            "deepseek-chat", "deepseek-reasoner", "deepseek-v4-flash", "deepseek-v4-pro" -> ImageInputCapability.UNSUPPORTED
+            else -> ImageInputCapability.UNKNOWN
         }
-        return ImageInputCapability.UNKNOWN
     }
+
+    fun isOfficialDeepSeek(baseUrl: String): Boolean = runCatching {
+        java.net.URI(baseUrl).host.equals("api.deepseek.com", ignoreCase = true)
+    }.getOrDefault(false)
 
     fun apiRole(message: ConversationMessage): String = when (message.senderKind) {
         SenderKind.USER -> "user"

@@ -76,7 +76,7 @@ fun AgentMemoryScreen(
     }
     val selectedAgent = agents.firstOrNull { it.id == selectedAgentId }
 
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+    Column(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Transparent)) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,

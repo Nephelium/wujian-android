@@ -97,9 +97,9 @@ fun FunctionalEntriesScreen(
         )
     }
 
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+    Column(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Transparent)) {
         Column(Modifier.padding(horizontal = 20.dp, vertical = 18.dp)) {
-            PageHeader(title = "记录", subtitle = "每一条都会留在本机，也会出现在它所属的那一天")
+            PageHeader(title = "记录", subtitle = "把日子里的微光，一页页收藏")
             Spacer(Modifier.height(16.dp))
             OutlinedTextField(
                 value = query,
@@ -127,7 +127,7 @@ fun FunctionalEntriesScreen(
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 FilterPill("卡片", !compactView) { compactView = false }
                 Spacer(Modifier.size(7.dp))
-                FilterPill("超小缩略图", compactView) { compactView = true }
+                FilterPill("小画廊", compactView) { compactView = true }
             }
         }
 

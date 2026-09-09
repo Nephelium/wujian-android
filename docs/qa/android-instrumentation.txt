@@ -1,0 +1,13 @@
+
+com.jingjing.xinyu.data.DataSafetyTest:.......
+com.jingjing.xinyu.data.UpgradeSafetyTest:.
+com.jingjing.xinyu.data.ai.VisionInputTest:...
+com.jingjing.xinyu.data.local.Migration1To2Test:.
+com.jingjing.xinyu.data.local.Migration2To3Test:.
+com.jingjing.xinyu.ui.PaperlightJourneyTest:.
+com.jingjing.xinyu.widget.WidgetComposerVisualTest:.
+com.jingjing.xinyu.widget.WidgetVisualTest:.
+
+Time: 40.816
+
+OK (16 tests)

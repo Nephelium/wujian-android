@@ -39,6 +39,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -77,7 +79,7 @@ fun CompanionHubScreen(
     var editingAgent by remember { mutableStateOf<AgentProfile?>(null) }
 
     androidx.compose.foundation.layout.Box(
-        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+        Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Transparent),
     ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -86,12 +88,12 @@ fun CompanionHubScreen(
         ) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("陪伴", style = MaterialTheme.typography.headlineMedium)
+                    com.jingjing.xinyu.ui.components.PageHeader("陪伴", "有话慢慢说，有人轻轻听")
                     Text(
                         when {
                             mentions > 0 -> "有 $mentions 条消息在叫你"
                             unread > 0 -> "$unread 条新消息，慢慢看就好"
-                            else -> "角色与群聊都只住在这台设备里"
+                            else -> "从一个熟悉的名字，开始今天的对话"
                         },
                         color = if (mentions > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodyMedium,
@@ -166,10 +168,11 @@ fun CompanionHubScreen(
                     .collectAsStateWithLifecycle(initialValue = emptyList())
                 val groupMembers = memberIds.mapNotNull { id -> agents.firstOrNull { it.id == id } }
                 Surface(
-                    modifier = Modifier.fillMaxWidth().clickable { onOpenConversation(conversation.id) },
+                    onClick = { onOpenConversation(conversation.id) },
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "打开会话：${conversation.title}" },
                     shape = RoundedCornerShape(22.dp),
                     color = MaterialTheme.colorScheme.surface,
-                    tonalElevation = if (conversation.isPinned) 2.dp else 0.dp,
+                    tonalElevation = 0.dp,
                 ) {
                     Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (directAgent != null) {

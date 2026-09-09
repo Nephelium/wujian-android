@@ -39,6 +39,7 @@ import java.time.LocalDateTime
 import java.util.UUID
 
 class WujianRepository(val database: WujianDatabase) {
+    suspend fun <T> inTransaction(block: suspend () -> T): T = database.withTransaction { block() }
     private val entryDao = database.entryDao()
     private val stateDao = database.dailyStateDao()
     private val calendarDao = database.calendarItemDao()
@@ -113,7 +114,7 @@ class WujianRepository(val database: WujianDatabase) {
                     id = PRIMARY_CONVERSATION_ID,
                     type = ConversationType.DIRECT,
                     title = settings.companionName.ifBlank { "秋叶" },
-                    backgroundKey = "chat-night-01",
+                    backgroundKey = "global",
                     proactiveEnabled = false,
                     minimumSilenceMinutes = settings.proactiveMinimumIntervalMinutes.coerceAtLeast(120),
                     maxAutonomousMessages = settings.proactiveMaxMessages.coerceIn(1, 20),
@@ -184,9 +185,14 @@ class WujianRepository(val database: WujianDatabase) {
         title: String,
         document: RichDocument,
         isAiDraft: Boolean = false,
-    ): Entry {
+        expectedRevision: Int? = null,
+    ): Entry = database.withTransaction {
         val now = LocalDateTime.now()
         val old = id?.let { entryDao.getById(it)?.toDomain() }
+        require(id == null || old != null) { "记录已被删除，请另存为新记录" }
+        require(expectedRevision == null || old?.revision == expectedRevision) {
+            "记录已被修改，请保留当前草稿并重新读取后再保存"
+        }
         val attachments = document.localImagePaths()
         val entry = Entry(
             id = old?.id ?: UUID.randomUUID().toString(),
@@ -219,7 +225,7 @@ class WujianRepository(val database: WujianDatabase) {
                 )
             }
         }
-        return entry
+        entry
     }
 
     suspend fun saveJournalDraftForDate(date: LocalDate, title: String, text: String): Entry {
@@ -504,6 +510,16 @@ class WujianRepository(val database: WujianDatabase) {
             .asReversed()
             .map { it.toConversationDomain() }
 
+    suspend fun chatEngagement(conversationId: String, now: LocalDateTime): com.jingjing.xinyu.domain.chat.ChatEngagement = database.withTransaction {
+        val since = now.minusDays(7).toString()
+        com.jingjing.xinyu.domain.chat.ChatEngagement(
+            chatDao.lastUserAt(conversationId)?.let(LocalDateTime::parse),
+            chatDao.recentUserCount(conversationId, since),
+            chatDao.recentUserDays(conversationId, since),
+            chatDao.lastAutonomousAt(conversationId)?.let(LocalDateTime::parse),
+        )
+    }
+
     suspend fun markConversationRead(conversationId: String) =
         chatDao.markConversationRead(conversationId, LocalDateTime.now().toString())
 
@@ -599,7 +615,7 @@ class WujianRepository(val database: WujianDatabase) {
         val content = buildString {
             conversationIds.forEach { conversationId ->
                 val eligible = chatDao.getByConversation(conversationId).filter { entity ->
-                    runCatching { LocalDateTime.parse(entity.createdAt).toLocalDate() == date }.getOrDefault(false) &&
+                    runCatching { logicalDate(LocalDateTime.parse(entity.createdAt)) == date }.getOrDefault(false) &&
                         when (entity.senderKind) {
                             SenderKind.USER.name -> true
                             SenderKind.AGENT.name -> entity.userParticipated
@@ -633,14 +649,15 @@ class WujianRepository(val database: WujianDatabase) {
         val entries = entryDao.getAll()
         val states = stateDao.getAll()
         val events = calendarDao.getAll()
-        val content = buildString {
-            appendLine("[记录]")
-            entries.forEach { appendLine("id=${it.id} rev=${it.revision} date=${it.logicalDate} kind=${it.kind} title=${it.title}\n${it.plainText}") }
-            appendLine("[每日状态]")
-            states.forEach { appendLine("date=${it.date} mood=${it.mood} energy=${it.energy} stress=${it.stress} social=${it.social} note=${it.note}") }
-            appendLine("[日历]")
-            events.forEach { appendLine("id=${it.id} startsAt=${it.startsAt} title=${it.title} completed=${it.isCompleted}") }
-        }
-        return if (content.length <= maxCharacters) content else content.takeLast(maxCharacters)
+        val now = LocalDateTime.now()
+        return com.jingjing.xinyu.domain.ai.LocalContextBudget.compose(
+            entries = entries.map { "id=${it.id} rev=${it.revision} date=${it.logicalDate} kind=${it.kind} title=${it.title}\n${it.plainText}" },
+            states = states.map { "date=${it.date} mood=${it.mood} energy=${it.energy} stress=${it.stress} social=${it.social} note=${it.note}" },
+            events = events.sortedWith(compareBy<com.jingjing.xinyu.data.local.CalendarItemEntity> {
+                it.isCompleted || it.startsAt < now.toString()
+            }.thenBy { kotlin.math.abs(java.time.Duration.between(now, LocalDateTime.parse(it.startsAt)).toMinutes()) })
+                .map { "id=${it.id} startsAt=${it.startsAt} title=${it.title} completed=${it.isCompleted}" },
+            maxCharacters = maxCharacters,
+        )
     }
 }

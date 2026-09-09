@@ -11,6 +11,8 @@ app/build/
 *.jks
 *.keystore
 secrets.properties
+API Key.txt
+docs/qa/private/
 *.apk
 docs/wujian-*.png
 docs/wujian-*.xml

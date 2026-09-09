@@ -17,15 +17,15 @@ val WujianTypography = Typography(
     headlineMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Medium,
-        fontSize = 25.sp,
-        lineHeight = 32.sp,
+        fontSize = 27.sp,
+        lineHeight = 36.sp,
         letterSpacing = (-0.15).sp,
     ),
     titleLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Medium,
-        fontSize = 19.sp,
-        lineHeight = 26.sp,
+        fontSize = 18.sp,
+        lineHeight = 27.sp,
     ),
     titleMedium = TextStyle(
         fontWeight = FontWeight.Medium,
@@ -34,7 +34,7 @@ val WujianTypography = Typography(
     ),
     bodyLarge = TextStyle(
         fontSize = 16.sp,
-        lineHeight = 26.sp,
+        lineHeight = 27.sp,
         letterSpacing = 0.15.sp,
     ),
     bodyMedium = TextStyle(
@@ -49,6 +49,6 @@ val WujianTypography = Typography(
     labelMedium = TextStyle(
         fontWeight = FontWeight.Medium,
         fontSize = 12.sp,
-        letterSpacing = 0.55.sp,
+        letterSpacing = 0.3.sp,
     ),
 )

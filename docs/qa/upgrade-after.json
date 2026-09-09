@@ -1,0 +1,23 @@
+{
+  "entries": {
+    "count": 6,
+    "sha256": "421f4040f7d91f477107a41043aaf550b45256322232b706f0985ac1c1b80b0d"
+  },
+  "chat_messages": {
+    "count": 4,
+    "sha256": "e2d00375b58c06fed2ba522f148166a0ce2258ea138236756427b5fe6016dee5"
+  },
+  "daily_states": {
+    "count": 1,
+    "sha256": "657fd84033edbea851e96d8b7bae56251a262b8b8be76aacd205401709b471fa"
+  },
+  "calendar_items": {
+    "count": 1,
+    "sha256": "c2a729e2ba17e7e356c84e4ded99065158631d1a2383dc4b2c624259507b25fd"
+  },
+  "attachments": {
+    "count": 1,
+    "sha256": "583a3237e0c528efc02ba19f912a5209eb83ebdab6fbbcbb890bfd09eb41b9a0"
+  },
+  "imageSha256": "08dcdf1c61b38001581dcefe136fe59258069e16995b53891b66e1e78f2b851a"
+}

@@ -1,5 +1,7 @@
 package com.jingjing.xinyu.ui.calendar
 
+import androidx.compose.foundation.Canvas
+import com.jingjing.xinyu.ui.components.MoodPebble
 import androidx.compose.foundation.background
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -38,6 +40,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -120,11 +128,11 @@ fun FunctionalCalendarScreen(viewModel: AppViewModel) {
     }
 
     Column(
-        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 18.dp),
+        modifier = Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Transparent).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 18.dp),
     ) {
         PageHeader(
             title = "日历",
-            subtitle = "状态、日记和日程都按真实日期回到自己的位置",
+            subtitle = "每一天，都有自己的天气",
             trailing = {
                 IconButton(onClick = { editingEvent = null; showEventEditor = true }) {
                     Icon(Icons.Filled.Add, contentDescription = "新建日程")
@@ -138,7 +146,10 @@ fun FunctionalCalendarScreen(viewModel: AppViewModel) {
                 Text(visibleMonth.format(DateTimeFormatter.ofPattern("yyyy年 M月")), style = MaterialTheme.typography.titleLarge)
                 IconButton(onClick = { visibleMonth = visibleMonth.plusMonths(1) }) { Text("›", style = MaterialTheme.typography.headlineMedium) }
             }
-            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("${states.count { YearMonth.from(it.date) == visibleMonth }} 天留下了心情", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(onClick = { selectedDate = logicalDate(LocalDateTime.now()); visibleMonth = YearMonth.from(selectedDate) }) { Text("回到今天") }
+            }
             WeekHeader()
             Spacer(Modifier.height(8.dp))
             MonthGrid(
@@ -224,7 +235,7 @@ private fun MonthGrid(
         dates.chunked(7).forEach { week ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 week.forEach { date ->
-                    if (date == null) Spacer(Modifier.weight(1f).aspectRatio(1f))
+                    if (date == null) Spacer(Modifier.weight(1f).height(62.dp))
                     else DayCell(
                         date = date,
                         state = states[date],
@@ -250,54 +261,29 @@ private fun DayCell(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val today = date == logicalDate(LocalDateTime.now())
+    val colors = MaterialTheme.colorScheme
     androidx.compose.material3.Surface(
-        modifier = modifier.aspectRatio(1f).clickable(onClick = onClick),
-        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-        shape = RoundedCornerShape(11.dp),
-        border = BorderStroke(if (selected) 2.dp else 1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.34f)),
+        modifier = modifier.height(62.dp).semantics(mergeDescendants = true) {
+            contentDescription = "${date.monthValue}月${date.dayOfMonth}日，" +
+                (state?.mood?.label() ?: "没有状态记录") +
+                (if (hasJournal) "，有日记" else "") + (if (hasEvent) "，有日程" else "")
+        }.clickable(onClick = onClick),
+        color = if (selected) colors.primaryContainer.copy(alpha = .8f) else Color.Transparent,
+        shape = RoundedCornerShape(16.dp),
     ) {
-        Box(Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 4.dp)) {
-            if (hasJournal) {
-                Icon(
-                    Icons.Filled.Edit,
-                    contentDescription = "有日记",
-                    tint = Sage,
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .offset(x = (-2).dp, y = (-2).dp)
-                        .size(9.dp),
-                )
+        Column(Modifier.fillMaxSize().padding(vertical = 5.dp), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween) {
+            Text(date.dayOfMonth.toString(), color = if (selected || today) colors.primary else colors.onSurface,
+                style = MaterialTheme.typography.labelLarge, fontWeight = if (selected || today) FontWeight.Bold else FontWeight.Normal)
+            if (state != null) MoodPebble(state.mood, Modifier.size(28.dp))
+            else Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.size(3.dp).background(colors.outlineVariant, androidx.compose.foundation.shape.CircleShape))
             }
-            if (hasEvent) {
-                Icon(
-                    Icons.Filled.DateRange,
-                    contentDescription = "有日程",
-                    tint = InkBlue,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .offset(x = 2.dp, y = (-2).dp)
-                        .size(9.dp),
-                )
-            }
-            Text(
-                date.dayOfMonth.toString(),
-                modifier = Modifier.align(Alignment.TopCenter).offset(y = (-2).dp),
-                color = MaterialTheme.colorScheme.onSurface,
-                fontWeight = if (selected || date == LocalDate.now()) FontWeight.Bold else FontWeight.Normal,
-            )
-            if (state != null) {
-                Column(
-                    Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height(12.dp)
-                        .clip(RoundedCornerShape(2.dp)),
-                ) {
-                    HeatStrip((state.mood.coerceIn(-3, 3) + 3) / 6f, Moon)
-                    HeatStrip(state.energy.coerceIn(0, 5) / 5f, Sage)
-                    HeatStrip(state.stress.coerceIn(0, 5) / 5f, RoseDust)
-                    HeatStrip(state.social.coerceIn(0, 5) / 5f, InkBlue)
-                }
+            Row(Modifier.height(5.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                if (hasJournal) Box(Modifier.size(4.dp).background(Sage, androidx.compose.foundation.shape.CircleShape))
+                if (hasEvent) Box(Modifier.size(4.dp).background(colors.primary, androidx.compose.foundation.shape.CircleShape))
+                if (today && !hasJournal && !hasEvent) Box(Modifier.size(4.dp).background(colors.primary, androidx.compose.foundation.shape.CircleShape))
             }
         }
     }
@@ -305,54 +291,31 @@ private fun DayCell(
 
 @Composable
 private fun StateCard(state: DailyState) {
-    SoftCard(Modifier.fillMaxWidth(), MaterialTheme.colorScheme.surface) {
-        Text(state.mood.label(), style = MaterialTheme.typography.titleLarge)
-        Text("心情 ${if (state.mood > 0) "+" else ""}${state.mood} / 3", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(15.dp))
-        MetricLine("精力", state.energy, color = Sage)
-        Spacer(Modifier.height(10.dp))
-        MetricLine("压力", state.stress, color = MaterialTheme.colorScheme.tertiary)
-        Spacer(Modifier.height(10.dp))
-        MetricLine("社交意愿", state.social, color = MaterialTheme.colorScheme.primary)
-        if (state.note.isNotBlank()) {
-            Spacer(Modifier.height(12.dp))
-            Text(state.note, style = MaterialTheme.typography.bodyMedium)
-        }
-    }
-}
-
-@Composable
-private fun HeatStrip(fraction: Float, color: Color, modifier: Modifier = Modifier) {
-    val boundedFraction = fraction.coerceIn(0f, 1f)
-    Box(
-        modifier.height(3.dp).fillMaxWidth()
-            .background(MaterialTheme.colorScheme.outline.copy(alpha = .16f)),
-    ) {
-        if (boundedFraction > 0f) {
-            Box(
-                Modifier.fillMaxWidth(boundedFraction).height(3.dp)
-                    .background(color.copy(alpha = .58f + boundedFraction * .42f)),
-            )
-        }
-    }
+    com.jingjing.xinyu.ui.components.InnerWeatherCard(state, Modifier.fillMaxWidth())
 }
 
 @Composable
 private fun HeatLegend() {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-        listOf("心情" to Moon, "精力" to Sage, "压力" to RoseDust, "社交" to InkBlue).forEach { (label, color) ->
-            Row(Modifier.padding(horizontal = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(width = 14.dp, height = 5.dp).background(color, RoundedCornerShape(3.dp)))
-                Spacer(Modifier.size(4.dp))
-                Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+            listOf(-3 to "低落", 0 to "平静", 3 to "明亮").forEach { (mood, name) ->
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    MoodPebble(mood, Modifier.size(18.dp))
+                    Text(name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
+        Text("小圆点标记日记与日程 · 轻点日期看完整状态", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
     }
 }
 
-private fun Int.label(): String = when {
-    this <= -2 -> "有些低沉"
-    this <= 0 -> "薄雾停留"
-    this <= 2 -> "薄雾转晴"
+private fun Int.label(): String = when (coerceIn(-3, 3)) {
+    -3 -> "想被轻轻接住"
+    -2 -> "有些低落"
+    -1 -> "薄雾停留"
+    0 -> "平静如常"
+    1 -> "一点晴意"
+    2 -> "心里放晴"
     else -> "明亮舒展"
 }

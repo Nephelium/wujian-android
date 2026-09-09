@@ -1,5 +1,6 @@
 package com.jingjing.xinyu.ui.entries
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -126,6 +127,12 @@ fun FunctionalEntryEditorScreen(
     var kind by rememberSaveable(entryId, stateSaver = EntryKindStateSaver) { mutableStateOf(initialKind) }
     var document by rememberSaveable(entryId, stateSaver = RichDocumentStateSaver) { mutableStateOf(RichDocument()) }
     var activeBlockId by rememberSaveable(entryId) { mutableStateOf<String?>(null) }
+    var baselineTitle by rememberSaveable(entryId) { mutableStateOf("") }
+    var baselineKind by rememberSaveable(entryId, stateSaver = EntryKindStateSaver) { mutableStateOf(initialKind) }
+    var baselineDocument by rememberSaveable(entryId) { mutableStateOf("") }
+    var expectedRevision by rememberSaveable(entryId) { mutableStateOf<Int?>(null) }
+    var confirmLeave by rememberSaveable(entryId) { mutableStateOf(false) }
+    var saving by remember(entryId) { mutableStateOf(false) }
     var initialized by rememberSaveable(entryId) { mutableStateOf(false) }
     var editing by rememberSaveable(entryId) { mutableStateOf(entryId == null) }
     var showTableDialog by rememberSaveable(entryId) { mutableStateOf(false) }
@@ -154,6 +161,10 @@ fun FunctionalEntryEditorScreen(
             title = loaded?.title.orEmpty()
             kind = loaded?.kind ?: initialKind
             loadDocument(RichDocumentCodec.decode(loaded?.documentJson.orEmpty(), loaded?.plainText.orEmpty()))
+            baselineTitle = title
+            baselineKind = kind
+            baselineDocument = RichDocumentCodec.encode(document)
+            expectedRevision = loaded?.revision
             initialized = true
         }
     }
@@ -216,6 +227,67 @@ fun FunctionalEntryEditorScreen(
         blocks = document.blocks.map { block -> textValues[block.id]?.let { block.copy(text = it.text).trimMarksToText() } ?: block },
     )
 
+    fun leaveEditor() {
+        confirmLeave = false
+        if (entryId == null) onBack()
+        else {
+            val loaded = existing
+            title = loaded?.title.orEmpty()
+            kind = loaded?.kind ?: initialKind
+            loadDocument(RichDocumentCodec.decode(loaded?.documentJson.orEmpty(), loaded?.plainText.orEmpty()))
+            baselineTitle = title
+            baselineKind = kind
+            baselineDocument = RichDocumentCodec.encode(document)
+            expectedRevision = loaded?.revision
+            editing = false
+        }
+    }
+
+    fun requestLeave() {
+        if (saving) return
+        if (!editing) onBack()
+        else if (title != baselineTitle || kind != baselineKind ||
+            RichDocumentCodec.encode(synchronizedDocument()) != baselineDocument) confirmLeave = true
+        else leaveEditor()
+    }
+
+    fun saveDocument() {
+        if (saving || !initialized) return
+        saving = true
+        val savedDocument = synchronizedDocument()
+        viewModel.saveEntry(
+            entryId, kind, title, savedDocument,
+            expectedRevision = expectedRevision,
+            onFailure = { saving = false },
+        ) { saved ->
+            saving = false
+            confirmLeave = false
+            title = saved.title
+            document = savedDocument
+            expectedRevision = saved.revision
+            baselineTitle = title
+            baselineKind = kind
+            baselineDocument = RichDocumentCodec.encode(document)
+            if (entryId == null) onBack() else editing = false
+        }
+    }
+
+    BackHandler(enabled = editing) { requestLeave() }
+    if (confirmLeave) {
+        AlertDialog(
+            onDismissRequest = { if (!saving) confirmLeave = false },
+            title = { Text("这页还有未保存的文字") },
+            text = { Text("保存后再离开，或继续写。放弃修改会恢复到上次保存的内容。") },
+            confirmButton = { TextButton(onClick = { saveDocument() }, enabled = !saving) { Text(if (saving) "正在保存…" else "保存并返回") } },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { leaveEditor() }, enabled = !saving) { Text("放弃修改") }
+                    TextButton(onClick = { confirmLeave = false }, enabled = !saving) { Text("继续编辑") }
+                }
+            },
+        )
+    }
+
     if (showTableDialog) {
         TableSizeDialog(
             onDismiss = { showTableDialog = false },
@@ -234,32 +306,22 @@ fun FunctionalEntryEditorScreen(
     }
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).imePadding()) {
-        Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 2.dp) {
+        Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 0.dp) {
             Row(Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = {
-                    if (editing && entryId != null) {
-                        val loaded = existing
-                        title = loaded?.title.orEmpty()
-                        kind = loaded?.kind ?: initialKind
-                        loadDocument(RichDocumentCodec.decode(loaded?.documentJson.orEmpty(), loaded?.plainText.orEmpty()))
-                        editing = false
-                    } else onBack()
-                }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = if (editing && entryId != null) "取消编辑" else "返回") }
+                IconButton(onClick = { requestLeave() }, enabled = !saving) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                }
                 Column(Modifier.weight(1f)) {
                     Text(if (editing) "${if (entryId == null) "新建" else "编辑"}${kind.displayName()}" else kind.displayName(), style = MaterialTheme.typography.titleMedium)
-                    Text(if (editing) "段落类型作用于选区或光标所在行" else "预览模式 · 内容不会被误改", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(if (editing) "写下今天，也留一点空白" else "一页留下来的时光", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 IconButton(onClick = { showCalendarDialog = true }) {
                     Icon(Icons.Filled.DateRange, contentDescription = "添加日程")
                 }
                 if (editing) {
-                    TextButton(onClick = {
-                        val savedDocument = synchronizedDocument()
-                        viewModel.saveEntry(entryId, kind, title, savedDocument) {
-                            document = savedDocument
-                            if (entryId == null) onBack() else editing = false
-                        }
-                    }) { Text("保存") }
+                    TextButton(onClick = { saveDocument() }, enabled = !saving && initialized) {
+                        Text(if (saving) "保存中…" else "保存")
+                    }
                 } else {
                     TextButton(onClick = { editing = true }) {
                         Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(18.dp))

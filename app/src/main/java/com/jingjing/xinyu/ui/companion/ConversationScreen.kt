@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -88,7 +89,10 @@ fun ConversationScreen(
     conversationId: String,
     viewModel: AppViewModel,
     onBack: () -> Unit,
+    onOpenWallpapers: () -> Unit = {},
 ) {
+    val actions by viewModel.aiActions.collectAsStateWithLifecycle()
+    var showActions by rememberSaveable { mutableStateOf(false) }
     val allConversations by viewModel.conversations.collectAsStateWithLifecycle()
     val allAgents by viewModel.agents.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -104,7 +108,7 @@ fun ConversationScreen(
     var input by rememberSaveable(conversationId, stateSaver = TextFieldValue.Saver) {
         mutableStateOf(TextFieldValue(""))
     }
-    val pendingImages = remember(conversationId) { mutableStateListOf<String>() }
+    var pendingImages by rememberSaveable(conversationId) { mutableStateOf(emptyList<String>()) }
     val listState = rememberLazyListState()
     var initialPositioned by remember(conversationId) { mutableStateOf(false) }
     var previousMessageCount by remember(conversationId) { mutableStateOf(0) }
@@ -112,7 +116,7 @@ fun ConversationScreen(
     var showMentionPicker by rememberSaveable { mutableStateOf(false) }
     var confirmDisband by rememberSaveable { mutableStateOf(false) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        uri?.let { viewModel.copyImage(it, "chat") { path -> pendingImages += path } }
+        uri?.let { if (pendingImages.size < 4) viewModel.copyImage(it, "chat") { path -> pendingImages = (pendingImages + path).take(4) } }
     }
 
     LaunchedEffect(conversationId) { viewModel.markConversationRead(conversationId) }
@@ -141,11 +145,9 @@ fun ConversationScreen(
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("会话不存在或正在载入……") }
         return
     }
-    val background = chatBackground(conversation.backgroundKey)
-    val dark = MaterialTheme.colorScheme.background.luminance() < .35f
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        Image(painterResource(background), "聊天背景", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background.copy(alpha = if (dark) .86f else .56f)))
+        val selection = conversation.backgroundKey
+        com.jingjing.xinyu.ui.components.WallpaperCanvas(selection, modifier = Modifier.fillMaxSize())
         Column(Modifier.fillMaxSize().imePadding()) {
             Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = .9f)) {
                 Row(Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 7.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -173,6 +175,8 @@ fun ConversationScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                    TextButton(onClick = onOpenWallpapers) { Text("壁纸") }
+                    TextButton(onClick = { showActions = true }) { Text("操作") }
                     IconButton(onClick = { showSettings = true }) { Icon(Icons.Filled.Settings, "会话设置") }
                 }
             }
@@ -193,8 +197,18 @@ fun ConversationScreen(
                             ConversationTimeSeparator(message.createdAt)
                             Spacer(Modifier.height(10.dp))
                         }
-                        ConversationBubble(message, agentMap, conversation, settings.userName, settings.userAvatarPath)
+                        val action = actions.firstOrNull { "ai-action-${it.id}" == message.id }
+                        ConversationBubble(
+                            message, agentMap, conversation, settings.userName, settings.userAvatarPath,
+                            actionUndone = action?.undoneAt != null,
+                            onUndo = action?.takeIf { it.undoneAt == null }?.let { { viewModel.undoAiAction(it.id) } },
+                        )
                     }
+                }
+            }
+            if (!replying && messages.lastOrNull()?.senderKind == SenderKind.USER) {
+                TextButton(onClick = { viewModel.sendConversationMessage(conversationId, "", retryOnly = true) }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                    Text("继续回复")
                 }
             }
             if (pendingImages.isNotEmpty()) {
@@ -202,7 +216,7 @@ fun ConversationScreen(
                     pendingImages.forEach { path ->
                         Box(Modifier.size(58.dp)) {
                             LocalFileImage(path, "待发送图片", Modifier.fillMaxSize().clip(RoundedCornerShape(11.dp)))
-                            Text("×", Modifier.align(Alignment.TopEnd).background(MaterialTheme.colorScheme.surface, CircleShape).clickable { pendingImages.remove(path) }.padding(horizontal = 5.dp))
+                            Text("×", Modifier.align(Alignment.TopEnd).background(MaterialTheme.colorScheme.surface, CircleShape).clickable { pendingImages = pendingImages - path }.padding(horizontal = 5.dp))
                         }
                     }
                 }
@@ -232,7 +246,7 @@ fun ConversationScreen(
             }
             Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = .9f)) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp), verticalAlignment = Alignment.Bottom) {
-                    IconButton(onClick = { picker.launch("image/*") }) { Icon(Icons.Filled.Add, "发送图片") }
+                    IconButton(enabled = pendingImages.size < 4, onClick = { picker.launch("image/*") }) { Icon(Icons.Filled.Add, "发送图片") }
                     if (conversation.type == ConversationType.GROUP) {
                         TextButton(onClick = { showMentionPicker = !showMentionPicker }) { Text("@") }
                     }
@@ -251,7 +265,7 @@ fun ConversationScreen(
                                     val images = pendingImages.toList()
                                     viewModel.sendConversationMessage(conversationId, text, images) {
                                         input = TextFieldValue("")
-                                        pendingImages.clear()
+                                        pendingImages = emptyList()
                                     }
                                 },
                             ) { Icon(Icons.AutoMirrored.Filled.Send, "发送") }
@@ -260,6 +274,29 @@ fun ConversationScreen(
                 }
             }
         }
+    }
+    if (showActions) {
+        AlertDialog(
+            onDismissRequest = { showActions = false },
+            title = { Text("AI 操作记录") },
+            text = {
+                Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("回看各会话的本地修改。已有后续编辑的内容会受到保护。", style = MaterialTheme.typography.bodySmall)
+                    if (actions.isEmpty()) Text("还没有操作记录")
+                    actions.forEach { action ->
+                        Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(16.dp)) {
+                            Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                                Text(action.reason, style = MaterialTheme.typography.bodyMedium)
+                                Text(action.createdAt.toString().replace('T', ' ').take(16), style = MaterialTheme.typography.labelSmall)
+                                if (action.undoneAt == null) TextButton(onClick = { viewModel.undoAiAction(action.id) }) { Text("撤销这次修改") }
+                                else Text("已撤销", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showActions = false }) { Text("完成") } },
+        )
     }
     if (showSettings) {
         ConversationSettingsDialog(
@@ -317,6 +354,8 @@ private fun ConversationBubble(
     conversation: Conversation,
     userName: String,
     userAvatarPath: String,
+    actionUndone: Boolean = false,
+    onUndo: (() -> Unit)? = null,
 ) {
     if (message.senderKind == SenderKind.SYSTEM) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
@@ -339,6 +378,8 @@ private fun ConversationBubble(
                     Column {
                         Text("App 回执", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
                         MarkdownText(message.text, compact = true)
+                        if (actionUndone) Text("已撤销", style = MaterialTheme.typography.labelMedium)
+                        else if (onUndo != null) TextButton(onClick = onUndo) { Text("撤销这次修改") }
                     }
                 }
             }
@@ -415,13 +456,12 @@ private fun ConversationSettingsDialog(
             }
         }
     }
-    var backgroundIndex by rememberSaveable { mutableStateOf((conversation.backgroundKey.hashCode().absoluteValue % 4)) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("会话设置") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(onClick = { backgroundIndex = (backgroundIndex + 1) % 4 }) { Text("换一张聊天背景") }
+                Text("聊天背景可在会话顶部的“壁纸”中预览和选择。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (conversation.type == ConversationType.GROUP) {
                     OutlinedTextField(title, { title = it }, Modifier.fillMaxWidth(), label = { Text("群聊名称") }, singleLine = true)
                     Text("群成员", style = MaterialTheme.typography.labelLarge)
@@ -497,7 +537,6 @@ private fun ConversationSettingsDialog(
                 onSave(
                     conversation.copy(
                         title = title.trim().ifBlank { conversation.title },
-                        backgroundKey = "chat-background-$backgroundIndex",
                         proactiveEnabled = proactive,
                         minimumSilenceMinutes = (hours.toIntOrNull() ?: 2).coerceAtLeast(2) * 60,
                         maxAutonomousMessages = (budget.toIntOrNull() ?: 10).coerceIn(1, 20),

@@ -30,6 +30,7 @@ class SettingsRepository(private val context: Context) {
         val quietStart = stringPreferencesKey("quiet_start")
         val quietEnd = stringPreferencesKey("quiet_end")
         val journalGenerationEnabled = booleanPreferencesKey("journal_generation_enabled")
+        val adaptiveProactiveEnabled = booleanPreferencesKey("adaptive_proactive_enabled")
         val proactiveChatEnabled = booleanPreferencesKey("proactive_chat_enabled")
         val proactiveMinimumIntervalMinutes = intPreferencesKey("proactive_minimum_interval_minutes")
         val proactiveMaxMessages = intPreferencesKey("proactive_max_messages")
@@ -38,6 +39,7 @@ class SettingsRepository(private val context: Context) {
         val chatRecallContextRadius = intPreferencesKey("chat_recall_context_radius")
         val chatReplyPreferencesJson = stringPreferencesKey("chat_reply_preferences_json")
         val customAgentTemplatesJson = stringPreferencesKey("custom_agent_templates_json")
+        val wallpaperPreferencesJson = stringPreferencesKey("wallpaper_preferences_json")
         val systemPrompt = stringPreferencesKey("system_prompt")
     }
 
@@ -65,6 +67,7 @@ class SettingsRepository(private val context: Context) {
             preferences[Keys.quietEnd] = updated.quietEnd
             preferences[Keys.journalGenerationEnabled] = updated.journalGenerationEnabled
             preferences[Keys.proactiveChatEnabled] = updated.proactiveChatEnabled
+            preferences[Keys.adaptiveProactiveEnabled] = updated.adaptiveProactiveEnabled
             preferences[Keys.proactiveMinimumIntervalMinutes] = updated.proactiveMinimumIntervalMinutes.coerceAtLeast(120)
             preferences[Keys.proactiveMaxMessages] = updated.proactiveMaxMessages.coerceIn(1, 20)
             preferences[Keys.proactiveWifiOnly] = updated.proactiveWifiOnly
@@ -72,6 +75,7 @@ class SettingsRepository(private val context: Context) {
             preferences[Keys.chatRecallContextRadius] = updated.chatRecallContextRadius.coerceIn(2, 12)
             preferences[Keys.chatReplyPreferencesJson] = updated.chatReplyPreferencesJson
             preferences[Keys.customAgentTemplatesJson] = updated.customAgentTemplatesJson
+            preferences[Keys.wallpaperPreferencesJson] = updated.wallpaperPreferencesJson
             preferences[Keys.systemPrompt] = updated.systemPrompt
         }
     }
@@ -81,7 +85,7 @@ class SettingsRepository(private val context: Context) {
     private fun fromPreferences(preferences: Preferences): AppSettings {
         val provider = preferences[Keys.provider]
             ?.let { runCatching { AiProvider.valueOf(it) }.getOrNull() }
-            ?: AiProvider.OPENAI
+            ?: AiProvider.DEEPSEEK
         return AppSettings(
             userName = preferences[Keys.userName] ?: "井井",
             userAvatarPath = preferences[Keys.userAvatarPath].orEmpty(),
@@ -104,6 +108,7 @@ class SettingsRepository(private val context: Context) {
             quietEnd = preferences[Keys.quietEnd] ?: "11:00",
             journalGenerationEnabled = preferences[Keys.journalGenerationEnabled] ?: true,
             proactiveChatEnabled = preferences[Keys.proactiveChatEnabled] ?: false,
+            adaptiveProactiveEnabled = preferences[Keys.adaptiveProactiveEnabled] ?: true,
             proactiveMinimumIntervalMinutes = (preferences[Keys.proactiveMinimumIntervalMinutes] ?: 120).coerceAtLeast(120),
             proactiveMaxMessages = (preferences[Keys.proactiveMaxMessages] ?: 10).coerceIn(1, 20),
             proactiveWifiOnly = preferences[Keys.proactiveWifiOnly] ?: false,
@@ -111,6 +116,7 @@ class SettingsRepository(private val context: Context) {
             chatRecallContextRadius = (preferences[Keys.chatRecallContextRadius] ?: 5).coerceIn(2, 12),
             chatReplyPreferencesJson = preferences[Keys.chatReplyPreferencesJson] ?: "{}",
             customAgentTemplatesJson = preferences[Keys.customAgentTemplatesJson] ?: "[]",
+            wallpaperPreferencesJson = preferences[Keys.wallpaperPreferencesJson] ?: "{}",
             systemPrompt = preferences[Keys.systemPrompt] ?: DEFAULT_COMPANION_PROMPT,
         )
     }

@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import com.jingjing.xinyu.AppContainer
 import com.jingjing.xinyu.data.settings.AiProvider
 import com.jingjing.xinyu.data.backup.BackupCandidate
+import com.jingjing.xinyu.data.settings.WallpaperPreferencesCodec
+import com.jingjing.xinyu.data.settings.UserWallpaper
 import com.jingjing.xinyu.data.settings.AppSettings
 import com.jingjing.xinyu.domain.model.CalendarItem
 import com.jingjing.xinyu.domain.model.AgentMemory
@@ -318,18 +320,18 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
         conversationId: String,
         text: String,
         attachmentPaths: List<String> = emptyList(),
+        retryOnly: Boolean = false,
         onQueued: (() -> Unit)? = null,
     ) {
-        if (text.isBlank() && attachmentPaths.isEmpty()) return
+        if (!retryOnly && text.isBlank() && attachmentPaths.isEmpty()) return
         conversationReplyJobs.remove(conversationId)?.cancel()
         val token = UUID.randomUUID().toString()
         conversationReplyTokens[conversationId] = token
         replyingConversationIds.value = replyingConversationIds.value + conversationId
         isAiReplying.value = true
-        onQueued?.invoke()
         conversationReplyJobs[conversationId] = viewModelScope.launch {
             try {
-                val result = container.conversationOrchestrator.sendUserMessage(conversationId, text, attachmentPaths)
+                val result = container.conversationOrchestrator.sendUserMessage(conversationId, text, attachmentPaths, onPersisted = onQueued, retryOnly = retryOnly)
                 if (result.skippedAgentNames.isNotEmpty()) {
                     _events.emit("未配置密钥，已跳过：${result.skippedAgentNames.joinToString("、")}")
                 }
@@ -337,7 +339,7 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
-                _events.emit("发送失败：${error.message.orEmpty()}")
+                _events.emit("回复未完成，可点“继续回复”重试：${error.message.orEmpty()}")
             } finally {
                 if (conversationReplyTokens[conversationId] == token) {
                     conversationReplyTokens.remove(conversationId)
@@ -374,15 +376,22 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
         kind: EntryKind,
         title: String,
         document: RichDocument,
+        expectedRevision: Int? = null,
+        onFailure: (() -> Unit)? = null,
         onSaved: ((Entry) -> Unit)? = null,
     ) {
         viewModelScope.launch {
-            runCatching { repository.saveEntry(id, kind, title, document) }
+            runCatching { repository.saveEntry(id, kind, title, document, expectedRevision = expectedRevision) }
                 .onSuccess {
                     _events.emit("记录已保存")
+                    WujianWidgetProvider.requestUpdate(container.application)
                     onSaved?.invoke(it)
                 }
-                .onFailure { _events.emit("记录保存失败：${it.message.orEmpty()}") }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    onFailure?.invoke()
+                    _events.emit("记录保存失败：${it.message.orEmpty()}")
+                }
         }
     }
 
@@ -453,6 +462,31 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
                     _events.emit(if (value.isBlank()) "API Key 已清除" else "API Key 已加密保存")
                 }
                 .onFailure { _events.emit("API Key 保存失败：${it.message.orEmpty()}") }
+        }
+    }
+
+    fun readDeepSeekKeyFile(uri: Uri, onRead: (String) -> Unit) {
+        viewModelScope.launch {
+            try {
+                val key = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val stream = requireNotNull(container.application.contentResolver.openInputStream(uri)) { "无法读取文件" }
+                    val text = stream.bufferedReader(Charsets.UTF_8).use { reader ->
+                        val buffer = CharArray(128 * 1024 + 1)
+                        var size = 0
+                        while (size < buffer.size) {
+                            val count = reader.read(buffer, size, buffer.size - size)
+                            if (count < 0) break
+                            size += count
+                        }
+                        require(size < buffer.size) { "密钥文件过大" }
+                        String(buffer, 0, size)
+                    }
+                    com.jingjing.xinyu.data.settings.ApiKeyImport.deepSeekKey(text)
+                }
+                onRead(key)
+                _events.emit("已读取 DeepSeek 密钥，请保存 AI 设置")
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) { _events.emit("导入失败：${error.message.orEmpty()}") }
         }
     }
 
@@ -560,8 +594,50 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
                 .onSuccess { result ->
                     _events.emit(result.message + result.preRestoreBackupPath?.let { "；恢复前快照：$it" }.orEmpty())
                 }
-                .onFailure { _events.emit("恢复失败，原数据未被确认替换：${it.message.orEmpty()}") }
+                .onFailure { _events.emit("恢复未完成：${it.message.orEmpty()}") }
             isBackupBusy.value = false
+        }
+    }
+
+    fun importWallpaper(uri: Uri, onFinished: () -> Unit, onImported: (String) -> Unit) {
+        viewModelScope.launch {
+            try {
+                val image = container.attachmentStore.copyWallpaperFromUri(uri)
+                val id = UUID.randomUUID().toString()
+                container.settingsRepository.update { settings ->
+                    val preferences = WallpaperPreferencesCodec.decode(settings.wallpaperPreferencesJson)
+                    settings.copy(wallpaperPreferencesJson = WallpaperPreferencesCodec.encode(preferences.copy(
+                        library = preferences.library + UserWallpaper(id, "自己的风景 ${preferences.library.size + 1}", image.path),
+                    )))
+                }
+                onImported("custom:$id")
+                _events.emit("壁纸已放进自己的风景")
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                _events.emit("导入失败：${error.message.orEmpty()}")
+            } finally { onFinished() }
+        }
+    }
+
+    fun applyWallpaper(key: String, veil: Int, target: String, conversationId: String?, onFinished: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            runCatching {
+                if (conversationId != null) {
+                    val conversation = requireNotNull(repository.getConversation(conversationId)) { "会话不存在" }
+                    val members = repository.getConversationAgents(conversationId).map { it.id }
+                    repository.saveConversation(conversation.copy(backgroundKey = key), members)
+                }
+                container.settingsRepository.update { settings ->
+                    val preferences = WallpaperPreferencesCodec.decode(settings.wallpaperPreferencesJson)
+                    settings.copy(wallpaperPreferencesJson = WallpaperPreferencesCodec.encode(preferences.copy(
+                        globalKey = if (conversationId == null && target == "global") key else preferences.globalKey,
+                        widgetKey = if (conversationId == null && target == "widget") key else preferences.widgetKey,
+                        veilPercent = veil,
+                    )))
+                }
+                WujianWidgetProvider.requestUpdate(container.application)
+            }.onSuccess { onFinished(true); _events.emit("风景已更新") }
+                .onFailure { if (it is CancellationException) throw it; onFinished(false); _events.emit("壁纸保存失败：${it.message.orEmpty()}") }
         }
     }
 

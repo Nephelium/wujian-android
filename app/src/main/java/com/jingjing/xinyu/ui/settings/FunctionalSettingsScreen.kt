@@ -70,7 +70,7 @@ import java.time.LocalDate
 import java.time.LocalTime
 
 @Composable
-fun FunctionalSettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
+fun FunctionalSettingsScreen(viewModel: AppViewModel, onBack: () -> Unit, onOpenWallpapers: () -> Unit = {}) {
     val stored by viewModel.settings.collectAsStateWithLifecycle()
     val storedKey by viewModel.apiKey.collectAsStateWithLifecycle()
     val aiBusy by viewModel.isAiReplying.collectAsStateWithLifecycle()
@@ -90,6 +90,14 @@ fun FunctionalSettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
         }
     }
     LaunchedEffect(storedKey) { if (!dirty) apiKeyDraft = storedKey }
+
+    val keyFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { viewModel.readDeepSeekKeyFile(it) { key ->
+            apiKeyDraft = key
+            draft = draft.copy(provider = AiProvider.DEEPSEEK, baseUrl = AiProvider.DEEPSEEK.defaultBaseUrl, model = AiProvider.DEEPSEEK.defaultModel)
+            dirty = true
+        } }
+    }
 
     val companionAvatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri?.let {
@@ -136,7 +144,7 @@ fun FunctionalSettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
         )
     }
 
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).verticalScroll(rememberScrollState()).imePadding().padding(horizontal = 20.dp)) {
+    Column(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Transparent).verticalScroll(rememberScrollState()).imePadding().padding(horizontal = 20.dp)) {
         Spacer(Modifier.height(8.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回") }
@@ -148,6 +156,12 @@ fun FunctionalSettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
         }
         Spacer(Modifier.height(18.dp))
 
+        SoftCard(Modifier.fillMaxWidth().clickable(onClick = onOpenWallpapers), MaterialTheme.colorScheme.primaryContainer) {
+            Text("雾光 · 壁纸与外观", style = MaterialTheme.typography.titleLarge)
+            Text("内置画廊、自己的照片与桌面小组件", style = MaterialTheme.typography.bodyMedium)
+            TextButton(onClick = onOpenWallpapers) { Text("挑一页风景 →") }
+        }
+        Spacer(Modifier.height(22.dp))
         SectionLabel("陪伴者")
         Spacer(Modifier.height(10.dp))
         SoftCard(Modifier.fillMaxWidth(), MaterialTheme.colorScheme.surface) {
@@ -235,6 +249,14 @@ fun FunctionalSettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                 visualTransformation = PasswordVisualTransformation(),
             )
             Spacer(Modifier.height(10.dp))
+            TextButton(onClick = { keyFilePicker.launch(arrayOf("text/plain", "application/octet-stream")) }) { Text("从密钥文本导入 DeepSeek v4.1") }
+            if (draft.provider == AiProvider.DEEPSEEK) {
+                TextButton(onClick = {
+                    draft = draft.copy(baseUrl = AiProvider.DEEPSEEK.defaultBaseUrl, model = AiProvider.DEEPSEEK.defaultModel)
+                    dirty = true
+                }) { Text("使用已验证的 v4.1 Flash · 支持图片") }
+                Text("当前 v4.1 接口名称含 expires-on-0910。若服务到期，请调整模型名称后测试连接；不会自动换成 v4。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { saveDraft(viewModel, draft, apiKeyDraft) { dirty = false } }) { Text("保存 AI 设置") }
                 TextButton(enabled = !aiBusy, onClick = {
@@ -299,7 +321,7 @@ fun FunctionalSettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
             }
             Text(draft.companionMode.guidance, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(12.dp))
-            Text("每天主动关心 ${draft.careFrequency} 次", style = MaterialTheme.typography.titleMedium)
+            Text("每天记录提醒上限 ${draft.careFrequency} 次", style = MaterialTheme.typography.titleMedium)
             Slider(
                 value = draft.careFrequency.toFloat(),
                 onValueChange = { draft = draft.copy(careFrequency = it.toInt()); dirty = true },
@@ -315,10 +337,13 @@ fun FunctionalSettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
             SettingSwitch("每日生成日记草稿", "次日 05:00 整理前一个逻辑日", draft.journalGenerationEnabled) { draft = draft.copy(journalGenerationEnabled = it); dirty = true }
             Spacer(Modifier.height(12.dp))
             SettingSwitch(
-                "允许群聊里的 AI 主动开场",
-                "默认关闭；只有同时开启了主动聊天的群聊会参与",
+                "允许 AI 主动开场",
+                "默认关闭；仅限单独开启主动聊天的会话，安静模式不主动开场",
                 draft.proactiveChatEnabled,
             ) { draft = draft.copy(proactiveChatEnabled = it); dirty = true }
+            SettingSwitch("跟随聊天节奏", "常聊时更亲近，数日未见或未回应时放慢；AI 发言不会增加活跃度", draft.adaptiveProactiveEnabled) {
+                draft = draft.copy(adaptiveProactiveEnabled = it); dirty = true
+            }
             Text("主动开场最短间隔 ${draft.proactiveMinimumIntervalMinutes / 60} 小时", style = MaterialTheme.typography.titleSmall)
             Slider(
                 value = (draft.proactiveMinimumIntervalMinutes / 60f).coerceIn(2f, 48f),

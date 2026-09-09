@@ -29,6 +29,7 @@ fun LocalFileImage(
     contentDescription: String,
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
+    alignment: Alignment = Alignment.Center,
 ) {
     val bundledResource = when (path) {
         "drawable://wujian_journal_showcase_01_campus" -> R.drawable.wujian_journal_showcase_01_campus
@@ -47,7 +48,7 @@ fun LocalFileImage(
     var bitmap by remember(path) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(path) {
         bitmap = withContext(Dispatchers.IO) {
-            BitmapFactory.decodeFile(path)?.asImageBitmap()
+            com.jingjing.xinyu.data.decodeSampledBitmap(path, 1440)?.asImageBitmap()
         }
     }
     if (bitmap != null) {
@@ -56,6 +57,7 @@ fun LocalFileImage(
             contentDescription = contentDescription,
             modifier = modifier,
             contentScale = contentScale,
+            alignment = alignment,
         )
     } else {
         Box(

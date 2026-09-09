@@ -74,6 +74,15 @@ fun RichDocument.localImagePaths(): List<String> = blocks.mapNotNull { block ->
     block.imagePath?.takeUnless { it.startsWith("drawable://") }
 }.distinct()
 
+/** A plain-text tool may never silently remove rich content. Title-only edits keep this instance. */
+fun RichDocument.withAiPlainText(text: String): RichDocument {
+    if (text == plainText()) return this
+    require(blocks.all { it.type == BlockType.BODY && it.marks.isEmpty() && it.imagePath == null }) {
+        "这条记录包含富文本、图片或表格；请在编辑器中修改正文，AI 可以安全修改标题"
+    }
+    return RichDocument.fromPlainText(text)
+}
+
 object RichDocumentCodec {
     fun encode(document: RichDocument): String = JSONObject().apply {
         put("version", maxOf(2, document.version))

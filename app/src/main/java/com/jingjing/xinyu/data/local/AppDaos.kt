@@ -95,6 +95,18 @@ interface CalendarItemDao {
 
 @Dao
 interface ChatMessageDao {
+    @Query("SELECT MAX(createdAt) FROM chat_messages WHERE conversationId = :conversationId AND senderKind = 'USER'")
+    suspend fun lastUserAt(conversationId: String): String?
+
+    @Query("SELECT COUNT(*) FROM chat_messages WHERE conversationId = :conversationId AND senderKind = 'USER' AND createdAt >= :since")
+    suspend fun recentUserCount(conversationId: String, since: String): Int
+
+    @Query("SELECT COUNT(DISTINCT substr(createdAt, 1, 10)) FROM chat_messages WHERE conversationId = :conversationId AND senderKind = 'USER' AND createdAt >= :since")
+    suspend fun recentUserDays(conversationId: String, since: String): Int
+
+    @Query("SELECT MAX(createdAt) FROM chat_messages WHERE conversationId = :conversationId AND senderKind = 'AGENT' AND userParticipated = 0")
+    suspend fun lastAutonomousAt(conversationId: String): String?
+
     @Query("SELECT * FROM chat_messages ORDER BY createdAt ASC")
     fun observeAll(): Flow<List<ChatMessageEntity>>
 

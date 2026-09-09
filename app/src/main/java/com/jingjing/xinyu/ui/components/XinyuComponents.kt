@@ -24,6 +24,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -81,12 +83,15 @@ fun SoftCard(
     containerColor: Color = MaterialTheme.colorScheme.surfaceVariant,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val shape = RoundedCornerShape(22.dp)
+    val shape = RoundedCornerShape(24.dp)
+    val dark = MaterialTheme.colorScheme.background.luminance() < .35f
+    val surface = if (dark && containerColor.luminance() > .55f) lerp(MaterialTheme.colorScheme.surface, containerColor, .09f) else containerColor
     Surface(
         modifier = modifier,
-        color = containerColor,
+        color = surface.copy(alpha = .96f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
         shape = shape,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.54f)),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
         shadowElevation = 0.dp,
     ) {
         Column(
@@ -130,14 +135,14 @@ fun StatusPill(
 ) {
     Surface(
         modifier = modifier,
-        color = color,
-        shape = RoundedCornerShape(12.dp),
+        color = if (MaterialTheme.colorScheme.background.luminance() < .35f) lerp(MaterialTheme.colorScheme.surface, color, .16f) else color,
+        shape = RoundedCornerShape(9.dp),
     ) {
         Text(
             text = text,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
             style = MaterialTheme.typography.labelMedium,
-            color = Ink,
+            color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )

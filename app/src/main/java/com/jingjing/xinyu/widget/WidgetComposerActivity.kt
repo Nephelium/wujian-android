@@ -37,6 +37,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -71,6 +72,7 @@ class WidgetComposerActivity : ComponentActivity() {
             XinyuTheme(settings.themePreference) {
                 WidgetComposerSheet(
                     mode = mode,
+                    wallpaperPreferences = com.jingjing.xinyu.data.settings.WallpaperPreferencesCodec.decode(settings.wallpaperPreferencesJson),
                     companionName = settings.companionName,
                     userName = settings.userName,
                     loadHistory = {
@@ -122,6 +124,7 @@ class WidgetComposerActivity : ComponentActivity() {
 @Composable
 private fun WidgetComposerSheet(
     mode: String,
+    wallpaperPreferences: com.jingjing.xinyu.data.settings.WallpaperPreferences,
     companionName: String,
     userName: String,
     loadHistory: suspend () -> List<WidgetChatLine>,
@@ -142,9 +145,11 @@ private fun WidgetComposerSheet(
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     LaunchedEffect(mode) {
-        if (mode == WidgetComposerActivity.MODE_CHAT) history = loadHistory()
         focusRequester.requestFocus()
         keyboard?.show()
+    }
+    LaunchedEffect(mode) {
+        if (mode == WidgetComposerActivity.MODE_CHAT) history = loadHistory()
     }
     Box(
         Modifier.fillMaxSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = .3f)).clickable(onClick = onDismiss).imePadding().padding(14.dp),
@@ -154,10 +159,16 @@ private fun WidgetComposerSheet(
             modifier = Modifier.fillMaxWidth().clickable(enabled = false) {},
             shape = RoundedCornerShape(28.dp),
             color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 6.dp,
-            shadowElevation = 12.dp,
+            tonalElevation = 0.dp,
+            shadowElevation = 0.dp,
         ) {
-            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                com.jingjing.xinyu.ui.components.WallpaperCanvas(
+                    selection = wallpaperPreferences.widgetKey, preferences = wallpaperPreferences,
+                    modifier = Modifier.fillMaxWidth().height(52.dp).clip(RoundedCornerShape(14.dp)), veil = .3f,
+                ) {
+                    Text("雾笺 · 此刻", Modifier.padding(14.dp), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface)
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(

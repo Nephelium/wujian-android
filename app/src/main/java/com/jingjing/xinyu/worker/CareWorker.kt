@@ -35,6 +35,14 @@ class CareWorker(appContext: Context, parameters: WorkerParameters) : CoroutineW
 
         val day = logicalDate(now).toString()
         val runtime = applicationContext.getSharedPreferences("wujian_care_runtime", Context.MODE_PRIVATE)
+        if (settings.adaptiveProactiveEnabled) {
+            val engagement = app.container.repository.chatEngagement(com.jingjing.xinyu.domain.chat.PRIMARY_CONVERSATION_ID, now)
+            if (engagement.lastUserAt != null) {
+                val interval = com.jingjing.xinyu.domain.chat.AdaptiveProactivePolicy.intervalMinutes(engagement, now, 120, true)
+                val previous = runtime.getString("lastAt", null)?.let { runCatching { LocalDateTime.parse(it) }.getOrNull() }
+                if (previous != null && now < previous.plusMinutes(interval)) return Result.success()
+            }
+        }
         val previousDay = runtime.getString("day", null)
         val count = if (previousDay == day) runtime.getInt("count", 0) else 0
         if (count >= settings.careFrequency) return Result.success()
@@ -68,7 +76,7 @@ class CareWorker(appContext: Context, parameters: WorkerParameters) : CoroutineW
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .build()
         NotificationManagerCompat.from(applicationContext).notify(day.hashCode() + count, notification)
-        runtime.edit().putString("day", day).putInt("count", count + 1).apply()
+        runtime.edit().putString("day", day).putInt("count", count + 1).putString("lastAt", now.toString()).apply()
         return Result.success()
     }
 }

@@ -10,6 +10,9 @@ import com.jingjing.xinyu.domain.model.DailyState
 import com.jingjing.xinyu.domain.model.Entry
 import com.jingjing.xinyu.domain.model.EntryKind
 import com.jingjing.xinyu.domain.model.RichDocument
+import com.jingjing.xinyu.domain.model.RichDocumentCodec
+import com.jingjing.xinyu.domain.model.withAiPlainText
+import kotlinx.coroutines.CancellationException
 import com.jingjing.xinyu.domain.model.StateSource
 import org.json.JSONObject
 import org.json.JSONArray
@@ -27,6 +30,7 @@ data class ToolExecution(
 
 class AiToolExecutor(private val repository: WujianRepository) {
     suspend fun execute(call: ParsedToolCall, callerAgentId: String): ToolExecution = runCatching {
+        repository.inTransaction {
         when (call.name) {
             "save_agent_memory" -> saveAgentMemory(call, callerAgentId)
             else -> {
@@ -34,7 +38,9 @@ class AiToolExecutor(private val repository: WujianRepository) {
                 executePrimaryTool(call)
             }
         }
+        }
     }.getOrElse { error ->
+        if (error is CancellationException) throw error
         ToolExecution(logId = null, success = false, message = error.message ?: "工具执行失败")
     }
 
@@ -48,44 +54,62 @@ class AiToolExecutor(private val repository: WujianRepository) {
             else -> error("不支持的工具：${call.name}")
         }
 
-    suspend fun undo(logId: String): ToolExecution {
-        val log = repository.getActionLog(logId)
-            ?: return ToolExecution(null, false, "找不到这条操作记录")
-        if (log.undoneAt != null) return ToolExecution(log.id, false, "这条操作已经撤销")
-        return runCatching {
+    suspend fun undo(logId: String): ToolExecution = runCatching {
+        repository.inTransaction {
+            val log = requireNotNull(repository.getActionLog(logId)) { "找不到这条操作记录" }
+            require(log.undoneAt == null) { "这条操作已经撤销" }
+            val conflict = "内容已有后续修改或已删除，为保留新内容，本次未撤销"
             when (log.toolName) {
-                "create_entry" -> log.targetId?.let { repository.deleteEntry(it) }
-                "create_calendar_event" -> log.targetId?.let { repository.deleteCalendarItem(it) }
+                "create_entry", "update_entry" -> {
+                    val current = requireNotNull(log.targetId?.let { repository.getEntry(it) }) { conflict }
+                    require(encodeEntry(current) == log.afterJson) { conflict }
+                    if (log.toolName == "create_entry") repository.deleteEntry(current.id)
+                    else {
+                        val before = decodeEntry(requireNotNull(log.beforeJson))
+                        repository.saveEntry(
+                            id = current.id, kind = before.kind, title = before.title,
+                            document = RichDocumentCodec.decode(before.documentJson, before.plainText),
+                            isAiDraft = before.isAiDraft, expectedRevision = current.revision,
+                        )
+                    }
+                }
+                "create_calendar_event" -> {
+                    val current = requireNotNull(log.targetId?.let { repository.getCalendarItem(it) }) { conflict }
+                    require(encodeCalendar(current) == log.afterJson) { conflict }
+                    repository.deleteCalendarItem(current.id)
+                }
                 "create_calendar_events" -> {
-                    val ids = JSONArray(requireNotNull(log.afterJson) { "缺少批量日程快照" })
-                    for (index in 0 until ids.length()) repository.deleteCalendarItem(ids.getString(index))
+                    val snapshots = JSONArray(requireNotNull(log.afterJson))
+                    val ids = (0 until snapshots.length()).map { index ->
+                        val snapshot = snapshots.optJSONObject(index)
+                            ?: error("旧版批量操作缺少完整快照，请在日历中逐项检查")
+                        val current = requireNotNull(repository.getCalendarItem(snapshot.getString("id"))) { conflict }
+                        require(encodeCalendar(current) == snapshot.toString()) { conflict }
+                        current.id
+                    }
+                    ids.forEach { repository.deleteCalendarItem(it) }
                 }
                 "save_agent_memory" -> {
-                    val memoryId = requireNotNull(log.targetId) { "缺少记忆 ID" }
-                    if (log.beforeJson == null) repository.deleteAgentMemory(memoryId)
+                    val current = requireNotNull(log.targetId?.let { repository.getAgentMemory(it) }) { conflict }
+                    require(encodeAgentMemory(current) == log.afterJson) { conflict }
+                    if (log.beforeJson == null) repository.deleteAgentMemory(current.id)
                     else repository.saveAgentMemory(decodeAgentMemory(log.beforeJson))
                 }
                 "save_daily_state" -> {
-                    val date = LocalDate.parse(requireNotNull(log.targetId) { "缺少状态日期" })
+                    val date = LocalDate.parse(requireNotNull(log.targetId))
+                    val current = requireNotNull(repository.getDailyState(date)) { conflict }
+                    require(encodeDailyState(current) == log.afterJson) { conflict }
                     if (log.beforeJson == null) repository.deleteDailyState(date)
                     else repository.saveDailyState(decodeDailyState(log.beforeJson))
-                }
-                "update_entry" -> {
-                    val before = requireNotNull(log.beforeJson) { "缺少撤销快照" }
-                    val entry = decodeEntry(before)
-                    repository.saveEntry(
-                        id = entry.id,
-                        kind = entry.kind,
-                        title = entry.title,
-                        document = com.jingjing.xinyu.domain.model.RichDocumentCodec.decode(entry.documentJson, entry.plainText),
-                        isAiDraft = entry.isAiDraft,
-                    )
                 }
                 else -> error("这类操作暂不支持撤销")
             }
             repository.saveActionLog(log.copy(status = "UNDONE", undoneAt = LocalDateTime.now().toString()))
             ToolExecution(log.id, true, "已撤销：${log.reason}")
-        }.getOrElse { ToolExecution(log.id, false, "撤销失败：${it.message.orEmpty()}") }
+        }
+    }.getOrElse {
+        if (it is CancellationException) throw it
+        ToolExecution(logId, false, "撤销失败：${it.message.orEmpty()}")
     }
 
     private suspend fun createEntry(call: ParsedToolCall): ToolExecution {
@@ -119,7 +143,8 @@ class AiToolExecutor(private val repository: WujianRepository) {
             id = old.id,
             kind = old.kind,
             title = newTitle,
-            document = RichDocument.fromPlainText(newText),
+            document = RichDocumentCodec.decode(old.documentJson, old.plainText).withAiPlainText(newText),
+            expectedRevision = expectedRevision,
             isAiDraft = old.isAiDraft,
         )
         val log = newLog(call, old.id, encodeEntry(old), encodeEntry(updated))
@@ -182,7 +207,7 @@ class AiToolExecutor(private val repository: WujianRepository) {
             call = call,
             targetId = null,
             before = null,
-            after = JSONArray(persisted.map { it.id }).toString(),
+            after = JSONArray(persisted.map { JSONObject(encodeCalendar(it)) }).toString(),
         )
         repository.saveActionLog(log)
         val range = persisted.minOf { it.startsAt }.toLocalDate().let { first ->
@@ -291,6 +316,8 @@ class AiToolExecutor(private val repository: WujianRepository) {
         .put("title", item.title)
         .put("startsAt", item.startsAt.toString())
         .put("durationMinutes", item.durationMinutes)
+        .put("isCompleted", item.isCompleted)
+        .put("accent", item.accent)
         .toString()
 
     private fun formatCalendar(item: CalendarItem): String =
