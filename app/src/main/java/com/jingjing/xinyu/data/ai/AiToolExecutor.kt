@@ -11,7 +11,7 @@ import com.jingjing.xinyu.domain.model.Entry
 import com.jingjing.xinyu.domain.model.EntryKind
 import com.jingjing.xinyu.domain.model.RichDocument
 import com.jingjing.xinyu.domain.model.RichDocumentCodec
-import com.jingjing.xinyu.domain.model.withAiPlainText
+import com.jingjing.xinyu.domain.ai.AiEntryEdit
 import kotlinx.coroutines.CancellationException
 import com.jingjing.xinyu.domain.model.StateSource
 import org.json.JSONObject
@@ -30,6 +30,7 @@ data class ToolExecution(
 
 class AiToolExecutor(private val repository: WujianRepository) {
     suspend fun execute(call: ParsedToolCall, callerAgentId: String): ToolExecution = runCatching {
+        call.argumentError?.let { problem -> error("${call.name} 未执行：$problem") }
         repository.inTransaction {
         when (call.name) {
             "save_agent_memory" -> saveAgentMemory(call, callerAgentId)
@@ -69,7 +70,7 @@ class AiToolExecutor(private val repository: WujianRepository) {
                         repository.saveEntry(
                             id = current.id, kind = before.kind, title = before.title,
                             document = RichDocumentCodec.decode(before.documentJson, before.plainText),
-                            isAiDraft = before.isAiDraft, expectedRevision = current.revision,
+                            isAiDraft = before.isAiDraft, editedByUser = false, expectedRevision = current.revision,
                         )
                     }
                 }
@@ -123,7 +124,7 @@ class AiToolExecutor(private val repository: WujianRepository) {
             kind = kind,
             title = title,
             document = RichDocument.fromPlainText(plainText),
-            isAiDraft = kind == EntryKind.JOURNAL,
+            isAiDraft = kind == EntryKind.JOURNAL, editedByUser = false,
         )
         val log = newLog(call, created.id, before = null, after = encodeEntry(created))
         repository.saveActionLog(log)
@@ -136,16 +137,19 @@ class AiToolExecutor(private val repository: WujianRepository) {
         val expectedRevision = args.getInt("expected_revision")
         val old = repository.getEntry(id) ?: error("记录不存在：$id")
         require(old.revision == expectedRevision) { "记录已被修改，请重新读取后再试" }
-        val newTitle = if (args.has("title") && !args.isNull("title")) args.getString("title") else old.title
-        val newText = if (args.has("plain_text") && !args.isNull("plain_text")) args.getString("plain_text") else old.plainText
-        require(newTitle != old.title || newText != old.plainText) { "没有实际修改内容" }
+        val edit = AiEntryEdit.apply(
+            oldTitle = old.title,
+            oldDocument = RichDocumentCodec.decode(old.documentJson, old.plainText),
+            requestedTitle = args.optionalString("title"),
+            requestedPlainText = args.optionalString("plain_text"),
+        )
         val updated = repository.saveEntry(
             id = old.id,
             kind = old.kind,
-            title = newTitle,
-            document = RichDocumentCodec.decode(old.documentJson, old.plainText).withAiPlainText(newText),
+            title = edit.title,
+            document = edit.document,
             expectedRevision = expectedRevision,
-            isAiDraft = old.isAiDraft,
+            isAiDraft = old.isAiDraft, editedByUser = false,
         )
         val log = newLog(call, old.id, encodeEntry(old), encodeEntry(updated))
         repository.saveActionLog(log)
@@ -253,13 +257,20 @@ class AiToolExecutor(private val repository: WujianRepository) {
     private suspend fun saveDailyState(call: ParsedToolCall): ToolExecution {
         val args = call.arguments
         val date = LocalDate.parse(args.getString("date"))
+        require(date.year in 2000..2100) { "日期年份不合理：${date.year}" }
+        val mood = args.getInt("mood")
+        val energy = args.getInt("energy")
+        val stress = args.getInt("stress")
+        val social = args.getInt("social")
+        require(mood in -3..3) { "心情必须在 -3 到 3 之间" }
+        require(energy in 0..5 && stress in 0..5 && social in 0..5) { "精力、压力和社交意愿必须在 0 到 5 之间" }
         val old = repository.getDailyState(date)
         val state = DailyState(
             date = date,
-            mood = args.getInt("mood"),
-            energy = args.getInt("energy"),
-            stress = args.getInt("stress"),
-            social = args.getInt("social"),
+            mood = mood,
+            energy = energy,
+            stress = stress,
+            social = social,
             sleep = old?.sleep ?: 3,
             source = StateSource.AI_INFERRED,
             confidence = 0.65f,
@@ -375,3 +386,6 @@ class AiToolExecutor(private val repository: WujianRepository) {
         )
     }
 }
+
+private fun JSONObject.optionalString(name: String): String? =
+    if (has(name) && !isNull(name)) getString(name) else null

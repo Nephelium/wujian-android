@@ -73,7 +73,7 @@ class VisionInputTest {
 
     /** Optional live check reads a runtime-only key; nothing sensitive is compiled or printed. */
     @Test fun liveV41VisionThroughActualAndroidTransport() = runBlocking {
-        if (InstrumentationRegistry.getArguments().getString("liveVision") != "true") return@runBlocking
+        org.junit.Assume.assumeTrue("需要显式提供在线测试参数", InstrumentationRegistry.getArguments().getString("liveVision") == "true")
         val keyFile = File(context.filesDir, "qa-runtime-deepseek.txt")
         try {
             val key = ApiKeyImport.deepSeekKey(keyFile.readText())
@@ -82,7 +82,7 @@ class VisionInputTest {
             val history = listOf(ConversationMessage("qa-vision", PRIMARY_CONVERSATION_ID, SenderKind.USER, null,
                 "用一句中文客观描述这张图片。", LocalDateTime.now(), listOf(image.path), userParticipated = true))
             val config = AgentRuntimeConfig(PRIMARY_AGENT_ID, "秋叶", AiProvider.DEEPSEEK, AiProvider.DEEPSEEK.defaultBaseUrl,
-                DEEPSEEK_V41_MODEL, "请仅描述实际可见的图像。", false, false, false)
+                DEEPSEEK_DEFAULT_MODEL, "请仅描述实际可见的图像。", false, false, false)
             val result = OpenAiCompatibleClient().completeAgent(config, key, history, emptyMap(), "测试用户")
             assertTrue(result.text.isNotBlank())
             assertTrue(result.text, listOf("湖", "山", "水", "雾").any(result.text::contains))

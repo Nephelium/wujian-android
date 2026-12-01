@@ -126,6 +126,37 @@ class PromptComposerTest {
         assertTrue(runtime.contains("Asia/Shanghai"))
     }
 
+    @Test fun `group opener gets concrete material and must open rather than pass`() {
+        val prompt = PromptComposer.composeRuntime(
+            agent("agent-cat", "栖迟", AgentRole.STANDARD, CAT_PERSONA_PROMPT),
+            context().copy(proactiveTurn = true, firstGroupPass = true, remainingAutonomousMessages = 1),
+        )
+        assertTrue(prompt.contains("本次可选话题方向"))
+        assertTrue(prompt.contains("不输出 PASS 或 END"))
+        assertTrue(prompt.contains("不虚构"))
+        assertFalse(prompt.contains("没有值得说的内容就选择 PASS"))
+        assertFalse(prompt.contains("开始自然收束"))
+    }
+
+    @Test fun `first pass permits another angle on user question after an AI replied`() {
+        val prompt = PromptComposer.composeRuntime(
+            agent("agent-cat", "栖迟", AgentRole.STANDARD, CAT_PERSONA_PROMPT),
+            context().copy(firstGroupPass = true, latestSenderKind = SenderKind.AGENT),
+        )
+        assertTrue(prompt.contains("不要因为前一位已回答就自动沉默"))
+        assertTrue(prompt.contains("尚未谈到的角度"))
+    }
+
+    @Test fun `tool contract reaches primary only and END cannot close for everyone`() {
+        val primary = PromptComposer.composeStable(agent(PRIMARY_AGENT_ID, "秋叶", AgentRole.PRIMARY, QIUYE_PERSONA_PROMPT))
+        val standard = PromptComposer.composeStable(agent("other", "栖迟", AgentRole.STANDARD, CAT_PERSONA_PROMPT))
+        assertTrue(primary.contains("expected_revision"))
+        assertTrue(primary.contains("最多执行 4 个"))
+        assertFalse(standard.contains("expected_revision"))
+        val runtime = PromptComposer.composeRuntime(agent("other", "栖迟", AgentRole.STANDARD, CAT_PERSONA_PROMPT), context(3))
+        assertTrue(runtime.contains("只让你退出本轮"))
+    }
+
     private fun agent(id: String, name: String, role: AgentRole, persona: String) = AgentProfile(
         id = id,
         name = name,

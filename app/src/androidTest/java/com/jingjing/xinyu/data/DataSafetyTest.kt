@@ -99,7 +99,7 @@ class DataSafetyTest {
             repo.saveConversationMessage(ConversationMessage(UUID.randomUUID().toString(), PRIMARY_CONVERSATION_ID,
                 SenderKind.USER, null, text, date.plusDays(1).atTime(hour, 30), userParticipated = true))
         }
-        val text = repo.journalConversationContextForDate(date)
+        val text = repo.journalConversationContext(date, date, "井井")
         assertTrue(text.contains("凌晨内容"))
         assertFalse(text.contains("新日内容"))
     }

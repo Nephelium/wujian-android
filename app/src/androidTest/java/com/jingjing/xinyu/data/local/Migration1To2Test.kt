@@ -37,7 +37,7 @@ class Migration1To2Test {
         helper.close()
 
         val migrated = Room.databaseBuilder(context, WujianDatabase::class.java, databaseName)
-            .addMigrations(WujianDatabase.MIGRATION_1_2, WujianDatabase.MIGRATION_2_3)
+            .addMigrations(WujianDatabase.MIGRATION_1_2, WujianDatabase.MIGRATION_2_3, WujianDatabase.MIGRATION_3_4)
             .allowMainThreadQueries()
             .build()
 

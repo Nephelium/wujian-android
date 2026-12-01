@@ -72,6 +72,7 @@ fun CompanionHubScreen(
     val conversations by viewModel.conversations.collectAsStateWithLifecycle()
     val agents by viewModel.agents.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val summaries by viewModel.conversationSummaries.collectAsStateWithLifecycle()
     val unread by viewModel.unreadChatCount.collectAsStateWithLifecycle()
     val mentions by viewModel.unreadMentionCount.collectAsStateWithLifecycle()
     var showCreateAgent by rememberSaveable { mutableStateOf(false) }
@@ -119,52 +120,15 @@ fun CompanionHubScreen(
                     )
                 }
             }
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("角色", style = MaterialTheme.typography.titleMedium)
-                    Row(
-                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        agents.forEach { agent ->
-                            Surface(
-                                modifier = Modifier.clickable {
-                                    if (agent.id == PRIMARY_AGENT_ID) onOpenSettings() else editingAgent = agent
-                                },
-                                shape = RoundedCornerShape(18.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .58f),
-                            ) {
-                                Column(
-                                    Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(5.dp),
-                                ) {
-                                    ProfileAvatar(
-                                        agent.avatarPath,
-                                        agent.name,
-                                        "${agent.name}头像",
-                                        Modifier.size(44.dp),
-                                        if (agent.id == PRIMARY_AGENT_ID) R.drawable.avatar_qiuye else null,
-                                    )
-                                    Text(agent.name, style = MaterialTheme.typography.labelLarge)
-                                    Text(if (agent.id == PRIMARY_AGENT_ID) "设置" else "编辑", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             items(conversations, key = { it.id }) { conversation ->
-                val conversationMessages by viewModel.observeConversationMessages(conversation.id)
-                    .collectAsStateWithLifecycle(initialValue = emptyList())
-                val latest = conversationMessages.lastOrNull()
-                val unreadHere = conversationMessages.count { it.senderKind == SenderKind.AGENT && it.readAt == null }
-                val mentionsHere = conversationMessages.count { it.mentionsUser && it.readAt == null }
+                val latest = summaries[conversation.id]
+                val unreadHere = latest?.unread ?: 0
+                val mentionsHere = latest?.mentions ?: 0
                 val directAgent = if (conversation.type == ConversationType.DIRECT) {
                     if (conversation.id.endsWith(PRIMARY_AGENT_ID) || conversation.isPinned) agents.firstOrNull { it.id == PRIMARY_AGENT_ID }
                     else agents.firstOrNull { conversation.id.endsWith(it.id) }
                 } else null
-                val memberIds by viewModel.observeConversationMemberIds(conversation.id)
+                val memberIds by remember(conversation.id) { viewModel.observeConversationMemberIds(conversation.id) }
                     .collectAsStateWithLifecycle(initialValue = emptyList())
                 val groupMembers = memberIds.mapNotNull { id -> agents.firstOrNull { it.id == id } }
                 Surface(
@@ -213,11 +177,11 @@ fun CompanionHubScreen(
                             Text(
                                 latest?.let { message ->
                                     val speaker = when (message.senderKind) {
-                                        SenderKind.USER -> "我"
-                                        SenderKind.SYSTEM -> "App"
-                                        SenderKind.AGENT -> agents.firstOrNull { it.id == message.senderId }?.name ?: "已删除角色"
+                                        SenderKind.USER.name -> "我"
+                                        SenderKind.SYSTEM.name -> "App"
+                                        else -> agents.firstOrNull { it.id == message.agentId }?.name ?: "已删除角色"
                                     }
-                                    "$speaker：${message.text.take(34)}"
+                                    "$speaker：${message.preview}"
                                 } ?: if (conversation.type == ConversationType.GROUP) {
                                     if (conversation.proactiveEnabled) "群聊 · 可在沉默后克制地主动说话" else "群聊 · 主动聊天已关闭"
                                 } else if (directAgent?.id == PRIMARY_AGENT_ID) {
@@ -227,6 +191,41 @@ fun CompanionHubScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 maxLines = 1,
                             )
+                        }
+                    }
+                }
+            }
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("角色", style = MaterialTheme.typography.titleMedium)
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        agents.forEach { agent ->
+                            Surface(
+                                modifier = Modifier.clickable {
+                                    if (agent.id == PRIMARY_AGENT_ID) onOpenSettings() else editingAgent = agent
+                                },
+                                shape = RoundedCornerShape(18.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .58f),
+                            ) {
+                                Column(
+                                    Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    ProfileAvatar(
+                                        agent.avatarPath,
+                                        agent.name,
+                                        "${agent.name}头像",
+                                        Modifier.size(44.dp),
+                                        if (agent.id == PRIMARY_AGENT_ID) R.drawable.avatar_qiuye else null,
+                                    )
+                                    Text(agent.name, style = MaterialTheme.typography.labelLarge)
+                                    Text(if (agent.id == PRIMARY_AGENT_ID) "设置" else "编辑", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
                         }
                     }
                 }

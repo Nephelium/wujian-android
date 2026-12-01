@@ -3,12 +3,28 @@ package com.jingjing.xinyu.domain.chat
 import kotlin.random.Random
 
 object ConversationTurnPolicy {
-    fun mentionedAgentIds(message: String, agents: List<AgentProfile>): Set<String> = agents
-        .filter { agent ->
-            Regex("@${Regex.escape(agent.name)}(?=$|[\\s，,。.!！?？、:：；;])", RegexOption.IGNORE_CASE)
-                .containsMatchIn(message)
+    /**
+     * Finds `@name` mentions (half- or full-width @). Chinese text often continues right after the
+     * name ("@秋叶你觉得呢"), so no separator is required; the longest matching name wins so "@栗子二号"
+     * never also selects "栗子". Latin names still need a word boundary ("@Ann" is not "@Anna").
+     */
+    fun mentionedAgentIds(message: String, agents: List<AgentProfile>): Set<String> {
+        val byLongestName = agents.filter { it.name.isNotBlank() }.sortedByDescending { it.name.length }
+        val mentioned = linkedSetOf<String>()
+        message.forEachIndexed { index, char ->
+            if (char != '@' && char != '＠') return@forEachIndexed
+            val rest = message.substring(index + 1)
+            byLongestName.firstOrNull { agent ->
+                rest.startsWith(agent.name, ignoreCase = true) && !continuesLatinWord(agent.name, rest.getOrNull(agent.name.length))
+            }?.let { mentioned += it.id }
         }
-        .mapTo(linkedSetOf()) { it.id }
+        return agents.map { it.id }.filterTo(linkedSetOf()) { it in mentioned }
+    }
+
+    private fun continuesLatinWord(name: String, next: Char?): Boolean =
+        next != null && name.last().isAsciiLetterOrDigit() && next.isAsciiLetterOrDigit()
+
+    private fun Char.isAsciiLetterOrDigit(): Boolean = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
 
     fun orderedCandidates(
         message: String,

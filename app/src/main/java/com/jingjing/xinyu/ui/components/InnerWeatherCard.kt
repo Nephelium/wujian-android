@@ -34,6 +34,7 @@ fun InnerWeatherCard(state: DailyState, modifier: Modifier = Modifier) {
                 Text("心情 ${if (state.mood > 0) "+" else ""}${state.mood}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Text(when (state.source) {
+                StateSource.DEMO -> "示例状态"
                 StateSource.SELF -> "自己记录"
                 StateSource.AI_INFERRED -> "AI 推测 · 待确认"
                 StateSource.MIXED -> "一起整理"

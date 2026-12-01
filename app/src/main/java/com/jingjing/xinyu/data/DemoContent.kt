@@ -109,7 +109,7 @@ object DemoContent {
         stress = 2,
         social = 2,
         sleep = 3,
-        source = StateSource.MIXED,
+        source = StateSource.DEMO,
         confidence = 0.78f,
     )
 

@@ -1,31 +1,50 @@
 package com.jingjing.xinyu.data.ai
 
 import com.jingjing.xinyu.data.WujianRepository
+import com.jingjing.xinyu.data.settings.ApiKeyState
+import com.jingjing.xinyu.data.settings.CompanionMode
 import com.jingjing.xinyu.data.settings.SecretStore
 import com.jingjing.xinyu.data.settings.SettingsRepository
+import com.jingjing.xinyu.data.settings.missingApiKeyMessage
+import com.jingjing.xinyu.domain.ai.AiContextBudget
 import com.jingjing.xinyu.domain.chat.AdaptiveProactivePolicy
+import com.jingjing.xinyu.domain.chat.AgentMessageSplitter
 import com.jingjing.xinyu.domain.chat.AgentProfile
 import com.jingjing.xinyu.domain.chat.AgentTurnDecision
 import com.jingjing.xinyu.domain.chat.AgentTurnParser
 import com.jingjing.xinyu.domain.chat.AutonomousSession
 import com.jingjing.xinyu.domain.chat.AutonomousSessionStatus
 import com.jingjing.xinyu.domain.chat.AutonomousTrigger
+import com.jingjing.xinyu.domain.chat.ChatReplyPreferencesCodec
 import com.jingjing.xinyu.domain.chat.Conversation
 import com.jingjing.xinyu.domain.chat.ConversationMessage
 import com.jingjing.xinyu.domain.chat.ConversationPromptContext
-import com.jingjing.xinyu.domain.chat.ConversationType
 import com.jingjing.xinyu.domain.chat.ConversationTurnPolicy
-import com.jingjing.xinyu.domain.chat.AgentMessageSplitter
-import com.jingjing.xinyu.domain.chat.ChatReplyPreferencesCodec
+import com.jingjing.xinyu.domain.chat.ConversationType
+import com.jingjing.xinyu.domain.chat.ConversationDiagnostics
+import com.jingjing.xinyu.domain.chat.ChatTraceKind
+import com.jingjing.xinyu.domain.chat.GroupTurnScheduler
 import com.jingjing.xinyu.domain.chat.GroupConversationCadence
 import com.jingjing.xinyu.domain.chat.PRIMARY_AGENT_ID
 import com.jingjing.xinyu.domain.chat.PromptComposer
 import com.jingjing.xinyu.domain.chat.SenderKind
 import com.jingjing.xinyu.domain.chat.UserMessageSubmissionPolicy
+import com.jingjing.xinyu.domain.time.QuietHours
+import com.jingjing.xinyu.domain.time.logicalDate
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -33,6 +52,7 @@ import java.time.LocalDateTime
 import java.time.ZonedDateTime
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
 data class ConversationSendResult(
@@ -44,57 +64,90 @@ class ConversationOrchestrator(
     private val repository: WujianRepository,
     private val settingsRepository: SettingsRepository,
     private val secretStore: SecretStore,
-    private val client: OpenAiCompatibleClient,
+    private val client: AgentCompletionClient,
     private val toolExecutor: AiToolExecutor,
+    private val apiKeyForAgent: suspend (AgentProfile) -> String? = { agent -> secretStore.readApiKey(agent.id, agent.baseUrl).takeIf(String::isNotBlank) },
 ) {
     private val messageSubmissionLocks = ConcurrentHashMap<String, Mutex>()
+    private val conversationLocks = ConcurrentHashMap<String, Mutex>()
+    private val proactiveJobs = ConcurrentHashMap<String, Job>()
+    val diagnostics = ConversationDiagnostics()
+    private val activeUserTurns = ConcurrentHashMap<String, AtomicInteger>()
+    private val activeIds = MutableStateFlow<Set<String>>(emptySet())
 
-    private val activeUserTurns = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+    /** Conversations with a user-triggered reply in progress, from any entry point (app or widget). */
+    val activeConversationIds: StateFlow<Set<String>> = activeIds.asStateFlow()
 
+    /**
+     * Saves the user's message (unless it is an accidental duplicate or [retryOnly]) and then asks the
+     * conversation's roles to reply. Persistence runs on the caller's dispatcher so [onPersisted] can
+     * touch UI state; prompt building and parsing run on [Dispatchers.Default].
+     */
     suspend fun sendUserMessage(
-        conversationId: String, text: String, attachmentPaths: List<String> = emptyList(),
-        onPersisted: (() -> Unit)? = null, retryOnly: Boolean = false,
-    ): ConversationSendResult {
-        val active = activeUserTurns.getOrPut(conversationId) { java.util.concurrent.atomic.AtomicInteger() }
-        active.incrementAndGet()
-        try { return performUserMessage(conversationId, text, attachmentPaths, onPersisted, retryOnly) }
-        finally { active.decrementAndGet() }
-    }
-
-    private suspend fun performUserMessage(
         conversationId: String,
         text: String,
         attachmentPaths: List<String> = emptyList(),
         onPersisted: (() -> Unit)? = null,
         retryOnly: Boolean = false,
+        retryMessageId: String? = null,
     ): ConversationSendResult {
-        val conversation = requireNotNull(repository.getConversation(conversationId)) { "会话不存在" }
-        val now = LocalDateTime.now()
-        messageSubmissionLocks.getOrPut(conversationId) { Mutex() }.withLock {
-            val previous = repository.getConversationHistory(conversationId, limit = 1).lastOrNull()
-            if (!retryOnly && !UserMessageSubmissionPolicy.isAccidentalDuplicate(previous, text, attachmentPaths, now)) {
-                repository.saveConversationMessage(
-                    ConversationMessage(
-                        id = UUID.randomUUID().toString(),
-                        conversationId = conversationId,
-                        senderKind = SenderKind.USER,
-                        senderId = null,
-                        text = text.trim(),
-                        createdAt = now,
-                        attachmentPaths = attachmentPaths,
-                        userParticipated = true,
-                    ),
-                )
+        markActive(conversationId, +1)
+        proactiveJobs[conversationId]?.cancel()
+        try {
+            if (!retryOnly) persistUserMessage(conversationId, text, attachmentPaths)
+            onPersisted?.invoke()
+            return withContext(Dispatchers.Default) {
+                conversationLocks.getOrPut(conversationId) { Mutex() }.withLock {
+                    val routingText = if (retryOnly) {
+                        val message = repository.getConversationHistory(conversationId, limit = 1).lastOrNull()
+                        require(message != null && message.senderKind == SenderKind.USER &&
+                            (retryMessageId == null || message.id == retryMessageId)) { "会话已有新消息，请重新选择" }
+                        message.text
+                    } else text
+                    replyToLatest(conversationId, routingText)
+                }
             }
+        } finally {
+            markActive(conversationId, -1)
         }
-        onPersisted?.invoke()
+    }
+
+    /** Persists a user message without requesting a reply. Returns false for an accidental duplicate. */
+    suspend fun persistUserMessage(conversationId: String, text: String, attachmentPaths: List<String> = emptyList()): Boolean {
+        requireNotNull(repository.getConversation(conversationId)) { "会话不存在" }
+        val now = LocalDateTime.now()
+        return messageSubmissionLocks.getOrPut(conversationId) { Mutex() }.withLock {
+            val previous = repository.getConversationHistory(conversationId, limit = 1).lastOrNull()
+            if (UserMessageSubmissionPolicy.isAccidentalDuplicate(previous, text, attachmentPaths, now)) return@withLock false
+            repository.saveConversationMessage(
+                ConversationMessage(
+                    id = UUID.randomUUID().toString(),
+                    conversationId = conversationId,
+                    senderKind = SenderKind.USER,
+                    senderId = null,
+                    text = text.trim(),
+                    createdAt = now,
+                    attachmentPaths = attachmentPaths,
+                    userParticipated = true,
+                ),
+            )
+            true
+        }
+    }
+
+    private fun markActive(conversationId: String, delta: Int) {
+        val count = activeUserTurns.getOrPut(conversationId) { AtomicInteger() }.addAndGet(delta)
+        activeIds.update { ids -> if (count > 0) ids + conversationId else ids - conversationId }
+    }
+
+    private suspend fun replyToLatest(conversationId: String, text: String): ConversationSendResult {
         delay(USER_MESSAGE_SETTLE_MILLIS)
+        val conversation = requireNotNull(repository.getConversation(conversationId)) { "会话不存在" }
         val agents = repository.getConversationAgents(conversationId).filter { it.enabled }
         require(agents.isNotEmpty()) { "当前会话里没有可用角色" }
         if (conversation.type == ConversationType.DIRECT) {
             val agent = agents.first()
-            val key = secretStore.readApiKey(agent.id)
-            require(key.isNotBlank()) { "请先为${agent.name}填写 API Key" }
+            val key = keyOrNull(agent) ?: error(missingKeyMessage(listOf(agent)))
             val turn = requestTurn(
                 agent = agent,
                 conversation = conversation,
@@ -104,15 +157,17 @@ class ConversationOrchestrator(
                 allowTools = agent.id == PRIMARY_AGENT_ID,
             )
             val saved = saveAgentReplies(conversation, agent.id, turn, userParticipated = true)
+            traceTurn(conversation.id, agent, turn, saved)
             return ConversationSendResult(saved)
         }
-
-        val mentionedIds = ConversationTurnPolicy.mentionedAgentIds(text, agents)
         val candidates = ConversationTurnPolicy.orderedCandidates(text, agents)
-        return if (mentionedIds.isNotEmpty()) {
+        return if (ConversationTurnPolicy.mentionedAgentIds(text, agents).isNotEmpty()) {
             replyToExplicitMentions(conversation, agents, candidates)
         } else {
-            runUserSeededGroupSession(conversation, agents, candidates)
+            val result = runGroupRounds(conversation, agents, candidates, AutonomousTrigger.USER)
+            if (result.usedMessages == 0 && result.skipped.isNotEmpty()) error(missingKeyMessage(result.skipped))
+            if (result.usedMessages == 0) result.lastFailure?.let { throw it }
+            ConversationSendResult(result.usedMessages, result.skipped.map { it.name })
         }
     }
 
@@ -121,142 +176,166 @@ class ConversationOrchestrator(
         allAgents: List<AgentProfile>,
         candidates: List<AgentProfile>,
     ): ConversationSendResult {
-        val skipped = mutableListOf<String>()
+        val skipped = mutableListOf<AgentProfile>()
         var replyCount = 0
+        var lastFailure: Throwable? = null
         candidates.forEach { agent ->
-            val key = secretStore.readApiKey(agent.id)
-            if (key.isBlank()) {
-                skipped += agent.name
+            val key = keyOrNull(agent)
+            if (key == null) {
+                skipped += agent
+                diagnostics.record(conversation.id, ChatTraceKind.MISSING_KEY, agent.name)
                 return@forEach
             }
-            val turn = requestTurn(
-                agent = agent,
-                conversation = conversation,
-                allAgents = allAgents,
-                apiKey = key,
-                userParticipated = true,
-                explicitlyMentioned = true,
-                allowTools = agent.id == PRIMARY_AGENT_ID,
-            )
-            if (turn.replies.isNotEmpty() || turn.toolResults.isNotEmpty()) {
-                replyCount += saveAgentReplies(conversation, agent.id, turn, userParticipated = true)
-            }
-        }
-        if (replyCount == 0 && skipped.isNotEmpty()) error("请先为${skipped.joinToString("、")}填写 API Key")
-        return ConversationSendResult(replyCount, skipped)
-    }
-
-    private suspend fun runUserSeededGroupSession(
-        conversation: Conversation,
-        allAgents: List<AgentProfile>,
-        candidates: List<AgentProfile>,
-    ): ConversationSendResult {
-        val budget = conversation.maxAutonomousMessages.coerceIn(1, 20)
-        var session = AutonomousSession(
-            id = "user-${UUID.randomUUID()}",
-            conversationId = conversation.id,
-            trigger = AutonomousTrigger.USER,
-            maxMessages = budget,
-            usedMessages = 0,
-            consecutivePasses = 0,
-            userParticipated = true,
-            status = AutonomousSessionStatus.RUNNING,
-            startedAt = LocalDateTime.now(),
-        )
-        repository.saveAutonomousSession(session)
-        val skipped = linkedSetOf<String>()
-        var lastAgentId: String? = null
-        var attempts = 0
-        var qiuyeToolsAttempted = false
-        var lastFailure: Throwable? = null
-        var preferredAgentIds = emptySet<String>()
-        var endedNaturally = false
-        val maxAttempts = budget + candidates.size * 2
-        try {
-            while (session.remainingMessages > 0 && session.consecutivePasses < MAX_CONSECUTIVE_PASSES && attempts < maxAttempts) {
-            val agent = ConversationTurnPolicy.nextRandomCandidate(
-                agents = candidates,
-                lastAgentId = lastAgentId,
-                preferredAgentIds = preferredAgentIds,
-            )
-            preferredAgentIds = preferredAgentIds - agent.id
-            attempts++
-            val key = secretStore.readApiKey(agent.id)
-            if (key.isBlank()) {
-                skipped += agent.name
-                continue
-            }
-            lastAgentId = agent.id
-            val allowTools = agent.id == PRIMARY_AGENT_ID && !qiuyeToolsAttempted
-            if (allowTools) qiuyeToolsAttempted = true
-            val attempted = runCatching {
+            // One failing role must not silence the others the user addressed in the same message.
+            val turn = try {
                 requestTurn(
                     agent = agent,
                     conversation = conversation,
                     allAgents = allAgents,
                     apiKey = key,
-                    remaining = session.remainingMessages,
                     userParticipated = true,
-                    allowTools = allowTools,
+                    explicitlyMentioned = true,
+                    allowTools = agent.id == PRIMARY_AGENT_ID,
                 )
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                lastFailure = error
+                diagnostics.record(conversation.id, ChatTraceKind.REQUEST_FAILED, agent.name)
+                return@forEach
             }
-            if (attempted.isFailure) {
-                lastFailure = attempted.exceptionOrNull()
-                if (lastFailure is CancellationException) throw lastFailure
-                session = session.copy(consecutivePasses = session.consecutivePasses + 1)
-                repository.saveAutonomousSession(session)
-                continue
-            }
-            val turn = attempted.getOrThrow()
-            when {
-                turn.decision == AgentTurnDecision.END -> {
-                    endedNaturally = true
-                    break
+            val saved = saveAgentReplies(conversation, agent.id, turn, userParticipated = true)
+            traceTurn(conversation.id, agent, turn, saved)
+            replyCount += saved
+        }
+        if (replyCount == 0 && skipped.isNotEmpty()) error(missingKeyMessage(skipped))
+        if (replyCount == 0) lastFailure?.let { throw it }
+        return ConversationSendResult(replyCount, skipped.map { it.name })
+    }
+
+    private data class GroupRoundResult(
+        val usedMessages: Int,
+        val skipped: List<AgentProfile>,
+        val lastFailure: Throwable?,
+    )
+
+    /**
+     * Shared bounded loop for group conversations started by the user or by the background worker.
+     * The user's turn may let the primary role use local tools once; background turns never write
+     * local records. The session row is always closed, including on cancellation and failure.
+     */
+    private suspend fun runGroupRounds(
+        conversation: Conversation,
+        allAgents: List<AgentProfile>,
+        candidates: List<AgentProfile>,
+        trigger: AutonomousTrigger,
+    ): GroupRoundResult {
+        val userTriggered = trigger == AutonomousTrigger.USER
+        val budget = conversation.maxAutonomousMessages.coerceIn(1, 20)
+        var session = AutonomousSession(
+            id = "${if (userTriggered) "user" else "autonomous"}-${UUID.randomUUID()}",
+            conversationId = conversation.id,
+            trigger = trigger,
+            maxMessages = budget,
+            usedMessages = 0,
+            consecutivePasses = 0,
+            userParticipated = userTriggered,
+            status = AutonomousSessionStatus.RUNNING,
+            startedAt = LocalDateTime.now(),
+        )
+        repository.saveAutonomousSession(session)
+        val skipped = linkedSetOf<AgentProfile>()
+        var lastAgentId: String? = null
+        var attempts = 0
+        var primaryToolsAttempted = false
+        var lastFailure: Throwable? = null
+        var preferredAgentIds = emptySet<String>()
+        val scheduler = GroupTurnScheduler(candidates.map { it.id })
+        val byId = candidates.associateBy { it.id }
+        val maxAttempts = budget + candidates.size * 2
+        diagnostics.record(conversation.id, ChatTraceKind.STARTED)
+        try {
+            while (session.remainingMessages > 0 && attempts < maxAttempts) {
+                val firstPass = scheduler.isFirstPass
+                val agent = byId[scheduler.next(preferredAgentIds)] ?: break
+                preferredAgentIds = preferredAgentIds - agent.id
+                attempts++
+                val key = keyOrNull(agent)
+                if (key == null) {
+                    skipped += agent
+                    scheduler.retire(agent.id)
+                    diagnostics.record(conversation.id, ChatTraceKind.MISSING_KEY, agent.name)
+                    continue
                 }
-                turn.decision == AgentTurnDecision.PASS || turn.replies.isEmpty() -> {
-                    session = session.copy(consecutivePasses = session.consecutivePasses + 1)
-                }
-                else -> {
-                    val saved = saveAgentReplies(
+                lastAgentId = agent.id
+                val allowTools = userTriggered && agent.id == PRIMARY_AGENT_ID && !primaryToolsAttempted
+                if (allowTools) primaryToolsAttempted = true
+                val turn = try {
+                    requestTurn(
+                        agent = agent,
                         conversation = conversation,
-                        agentId = agent.id,
-                        turn = turn,
-                        sessionId = session.id,
-                        userParticipated = true,
-                        maxMessages = session.remainingMessages,
+                        allAgents = allAgents,
+                        apiKey = key,
+                        remaining = session.remainingMessages,
+                        userParticipated = userTriggered,
+                        proactiveTurn = !userTriggered && session.usedMessages == 0,
+                        firstGroupPass = firstPass,
+                        allowTools = allowTools,
                     )
-                    session = session.copy(usedMessages = session.usedMessages + saved, consecutivePasses = 0)
-                    preferredAgentIds = preferredAgentIds + turn.mentionedAgentIds
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    lastFailure = error
+                    scheduler.retire(agent.id)
+                    diagnostics.record(conversation.id, ChatTraceKind.REQUEST_FAILED, agent.name)
+                    session = session.copy(consecutivePasses = session.consecutivePasses + 1)
+                    repository.saveAutonomousSession(session)
+                    continue
                 }
-            }
+                when {
+                    turn.decision == AgentTurnDecision.END -> {
+                        scheduler.record(agent.id, AgentTurnDecision.END)
+                        diagnostics.record(conversation.id, ChatTraceKind.END, agent.name)
+                        session = session.copy(consecutivePasses = session.consecutivePasses + 1)
+                    }
+                    turn.decision == AgentTurnDecision.PASS || turn.replies.isEmpty() -> {
+                        // A silent turn can still have changed data; its receipt must stay visible.
+                        saveToolReceipts(conversation, turn.toolResults, session.id, userTriggered)
+                        scheduler.record(agent.id, AgentTurnDecision.PASS)
+                        diagnostics.record(conversation.id, ChatTraceKind.PASS, agent.name)
+                        session = session.copy(consecutivePasses = session.consecutivePasses + 1)
+                    }
+                    else -> {
+                        val saved = saveAgentReplies(
+                            conversation = conversation,
+                            agentId = agent.id,
+                            turn = turn,
+                            sessionId = session.id,
+                            userParticipated = userTriggered,
+                            maxMessages = if (firstPass) 1 else session.remainingMessages,
+                        )
+                        scheduler.record(agent.id, AgentTurnDecision.REPLY)
+                        diagnostics.record(conversation.id, ChatTraceKind.REPLY, agent.name, saved)
+                        session = session.copy(usedMessages = session.usedMessages + saved, consecutivePasses = 0)
+                        preferredAgentIds = preferredAgentIds + turn.mentionedAgentIds
+                    }
+                }
                 repository.saveAutonomousSession(session)
             }
-            if (session.usedMessages > 0 && !endedNaturally) {
-                val closing = appendNaturalClosure(
-                    conversation = conversation,
-                    agents = allAgents,
-                    session = session,
-                    lastAgentId = lastAgentId,
-                    preferredAgentIds = preferredAgentIds,
-                    userParticipated = true,
-                )
-                session = closing.session
-                lastAgentId = closing.lastAgentId
+            if (session.remainingMessages == 0 && scheduler.activeAgentIds.isNotEmpty()) {
+                session = appendNaturalClosure(conversation, allAgents, session, lastAgentId, preferredAgentIds, userTriggered, scheduler.activeAgentIds)
                 repository.saveAutonomousSession(session)
             }
         } catch (error: CancellationException) {
-            withContext(NonCancellable) {
-                repository.saveAutonomousSession(
-                    session.copy(status = AutonomousSessionStatus.FINISHED, endedAt = LocalDateTime.now()),
-                )
-            }
+            diagnostics.record(conversation.id, ChatTraceKind.CANCELLED)
             throw error
+        } finally {
+            val finished = session.copy(status = AutonomousSessionStatus.FINISHED, endedAt = LocalDateTime.now())
+            withContext(NonCancellable) { runCatching { repository.saveAutonomousSession(finished) } }
+            session = finished
         }
-        session = session.copy(status = AutonomousSessionStatus.FINISHED, endedAt = LocalDateTime.now())
-        repository.saveAutonomousSession(session)
-        if (session.usedMessages == 0 && skipped.isNotEmpty()) error("请先为${skipped.joinToString("、")}填写 API Key")
-        if (session.usedMessages == 0 && lastFailure != null) throw lastFailure
-        return ConversationSendResult(session.usedMessages, skipped.toList())
+        diagnostics.record(conversation.id, ChatTraceKind.FINISHED, count = session.usedMessages)
+        return GroupRoundResult(session.usedMessages, skipped.toList(), lastFailure)
     }
 
     private suspend fun requestTurn(
@@ -267,10 +346,13 @@ class ConversationOrchestrator(
         remaining: Int? = null,
         userParticipated: Boolean,
         proactiveTurn: Boolean = false,
+        firstGroupPass: Boolean = false,
         explicitlyMentioned: Boolean = false,
         closingTurn: Boolean = false,
         allowTools: Boolean,
     ): AgentReplyAttempt {
+        // The read-only loop may call the model up to five times; reuse the expensive local context.
+        val localContextCache = HashMap<Int, String>()
         var completion = requestAgent(
             agent = agent,
             conversation = conversation,
@@ -279,48 +361,54 @@ class ConversationOrchestrator(
             remaining = remaining,
             userParticipated = userParticipated,
             proactiveTurn = proactiveTurn,
+            firstGroupPass = firstGroupPass,
             explicitlyMentioned = explicitlyMentioned,
             closingTurn = closingTurn,
             allowTools = allowTools,
+            localContextCache = localContextCache,
         )
-        val readBudget = com.jingjing.xinyu.domain.ai.AiContextBudget(settingsRepository.settings.first().aiContextCharacters).retrieved
+        val settings = settingsRepository.settings.first()
+        val readBudget = AiContextBudget(settings.aiContextCharacters).retrieved
         completion = ReadOnlyContextLoop.run(completion, maxContextCharacters = readBudget, read = { call ->
-            if (call.name in LocalEntryReader.TOOL_NAMES) {
-                LocalEntryReader(repository).execute(call, agent.id, readBudget - 200)
-            } else {
-                val currentSettings = settingsRepository.settings.first()
-                val result = repository.recallAgentConversationContext(
+            when {
+                call.name in LocalEntryReader.TOOL_NAMES -> LocalEntryReader(repository).execute(call, agent.id, readBudget - 200)
+                call.argumentError != null -> "检索未执行：${call.argumentError}"
+                else -> repository.recallAgentConversationContext(
                     agentId = agent.id,
                     query = call.arguments.optString("query").trim(),
                     currentConversationId = conversation.id,
-                    userName = currentSettings.userName,
+                    userName = settings.userName,
                     maxCharacters = readBudget - 300,
                     maxWindows = call.arguments.optInt("limit", 8).coerceIn(1, 12),
-                    contextRadius = currentSettings.chatRecallContextRadius,
-                )
-                result.ifBlank { "没有找到足够相关的旧聊天。不要因此编造回忆。" }
+                    contextRadius = settings.chatRecallContextRadius,
+                ).ifBlank { "没有找到足够相关的旧聊天。不要因此编造回忆。" }
             }
         }, complete = { readContext, allowMoreReads ->
             requestAgent(
                 agent = agent, conversation = conversation, allAgents = allAgents, apiKey = apiKey,
                 remaining = remaining, userParticipated = userParticipated, supplementalMemory = readContext,
                 proactiveTurn = proactiveTurn, explicitlyMentioned = explicitlyMentioned,
+                firstGroupPass = firstGroupPass,
                 closingTurn = closingTurn, allowTools = allowTools, allowContextReads = allowMoreReads,
+                localContextCache = localContextCache,
             )
         })
-        val toolResults = completion.toolCalls
+        val actionable = completion.toolCalls
             .filterNot { it.name in ReadOnlyContextLoop.toolNames }
             .filter { call -> call.name == AGENT_MEMORY_TOOL || (allowTools && agent.id == PRIMARY_AGENT_ID) }
-            .take(MAX_TOOL_CALLS)
-            .map { call -> toolExecutor.execute(call, callerAgentId = agent.id) }
-        val parsed = AgentTurnParser.parse(completion.text, settingsRepository.settings.first().userName)
+        val toolResults = actionable.take(MAX_TOOL_CALLS).map { call -> toolExecutor.execute(call, callerAgentId = agent.id) } +
+            actionable.drop(MAX_TOOL_CALLS).map { call ->
+                ToolExecution(null, false, "${call.name} 未执行：单轮最多 $MAX_TOOL_CALLS 个工具调用，请分次完成")
+            }
+        val parsed = AgentTurnParser.parse(completion.text, settings.userName)
         val verifiedResults = buildList {
             addAll(toolResults)
-            if (toolResults.none { it.success } && VerifiedToolClaimPolicy.claimsLocalWriteSucceeded(parsed.text)) {
+            // Only turns that could write local records can misreport a write; other roles may talk
+            // about diaries freely without triggering the warning.
+            if (allowTools && toolResults.none { it.success } && VerifiedToolClaimPolicy.claimsLocalWriteSucceeded(parsed.text)) {
                 add(ToolExecution(null, false, "App 未收到成功的本地工具调用；上方自然语言不代表日程或记录已经写入"))
             }
         }
-        val settings = settingsRepository.settings.first()
         val preferences = ChatReplyPreferencesCodec.decode(settings.chatReplyPreferencesJson)
         val maxReplyCharacters = when (conversation.type) {
             ConversationType.DIRECT -> preferences.privateLimit(agent.id)
@@ -380,7 +468,17 @@ class ConversationOrchestrator(
                 delay(bubbleDelay)
             }
         }
-        turn.toolResults.forEach { result ->
+        saveToolReceipts(conversation, turn.toolResults, sessionId, userParticipated)
+        return selectedReplies.size
+    }
+
+    private suspend fun saveToolReceipts(
+        conversation: Conversation,
+        results: List<ToolExecution>,
+        sessionId: String?,
+        userParticipated: Boolean,
+    ) {
+        results.forEach { result ->
             repository.saveConversationMessage(
                 ConversationMessage(
                     id = result.logId?.let { "ai-action-$it" } ?: UUID.randomUUID().toString(),
@@ -394,42 +492,124 @@ class ConversationOrchestrator(
                 ),
             )
         }
-        return selectedReplies.size
     }
 
-    suspend fun runDueAutonomous(now: LocalDateTime = LocalDateTime.now()): Int {
+    /**
+     * Runs due proactive turns. Each conversation is isolated: a failure postpones only that
+     * conversation (sooner for transient errors, a full interval for configuration errors).
+     */
+    suspend fun runDueAutonomous(
+        now: LocalDateTime = LocalDateTime.now(),
+        onConversationGenerated: suspend (Conversation) -> Unit = {},
+    ): Int = withContext(Dispatchers.Default) {
         val settings = settingsRepository.settings.first()
-        if (!settings.proactiveChatEnabled || settings.companionMode == com.jingjing.xinyu.data.settings.CompanionMode.QUIET) return 0
-        val time = now.toLocalTime()
-        val start = runCatching { java.time.LocalTime.parse(settings.quietStart) }.getOrDefault(java.time.LocalTime.of(1, 0))
-        val end = runCatching { java.time.LocalTime.parse(settings.quietEnd) }.getOrDefault(java.time.LocalTime.of(11, 0))
-        val quiet = if (start < end) time >= start && time < end else start == end || time >= start || time < end
-        if (settings.quietHoursEnabled && quiet) return 0
+        val blocked = when {
+            !settings.proactiveChatEnabled || settings.companionMode == CompanionMode.QUIET -> ChatTraceKind.DISABLED
+            QuietHours.isQuiet(settings.quietHoursEnabled, now.toLocalTime(), settings.quietStart, settings.quietEnd) -> ChatTraceKind.QUIET_HOURS
+            else -> null
+        }
+        if (blocked != null) {
+            recordProactiveSkip(blocked, repository.getAllConversations().filter { it.proactiveEnabled }.map { it.id })
+            return@withContext 0
+        }
+        repository.pruneAutonomousSessions(now)
         var generated = 0
         repository.getProactiveCandidates(now).forEach { conversation ->
-            if (!conversation.proactiveEnabled || (activeUserTurns[conversation.id]?.get() ?: 0) > 0) return@forEach
+            if (!conversation.proactiveEnabled) return@forEach
+            if ((activeUserTurns[conversation.id]?.get() ?: 0) > 0) {
+                diagnostics.record(conversation.id, ChatTraceKind.BUSY)
+                return@forEach
+            }
             val engagement = repository.chatEngagement(conversation.id, now)
-            val eligible = AdaptiveProactivePolicy.eligibleAt(engagement, now,
-                maxOf(settings.proactiveMinimumIntervalMinutes, conversation.minimumSilenceMinutes), settings.adaptiveProactiveEnabled)
+            val eligible = AdaptiveProactivePolicy.eligibleAt(
+                engagement, now,
+                maxOf(settings.proactiveMinimumIntervalMinutes, conversation.minimumSilenceMinutes), settings.adaptiveProactiveEnabled,
+            )
             if (eligible > now) {
+                diagnostics.record(conversation.id, ChatTraceKind.COOLDOWN)
                 repository.scheduleNextProactive(conversation.id, eligible)
                 return@forEach
             }
-            generated += when (conversation.type) {
-                ConversationType.DIRECT -> runDirectProactiveTurn(conversation, now)
-                ConversationType.GROUP -> runAutonomousSession(conversation, now)
+            try {
+                val saved = executeProactive(conversation, AutonomousTrigger.BACKGROUND, now)
+                generated += saved
+                if (saved > 0) onConversationGenerated(conversation)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                diagnostics.record(conversation.id, ChatTraceKind.REQUEST_FAILED)
+                val retryAt = if (error is AiHttpException && error.isConfigurationError) {
+                    nextEligibleAt(conversation, LocalDateTime.now())
+                } else {
+                    LocalDateTime.now().plusMinutes(TRANSIENT_RETRY_MINUTES)
+                }
+                repository.scheduleNextProactive(conversation.id, retryAt)
             }
         }
-        return generated
+        generated
     }
 
-    private suspend fun runDirectProactiveTurn(
-        conversation: Conversation,
-        now: LocalDateTime,
-    ): Int {
+    /** An explicit user action: bypass automatic timing/settings; never notify or enable switches. */
+    suspend fun tryProactiveNow(conversationId: String): Int = withContext(Dispatchers.Default) {
+        val conversation = requireNotNull(repository.getConversation(conversationId)) { "会话不存在" }
+        executeProactive(conversation, AutonomousTrigger.MANUAL, LocalDateTime.now())
+    }
+
+    fun recordProactiveSkip(kind: ChatTraceKind, conversationIds: List<String>) {
+        conversationIds.forEach { diagnostics.record(it, kind) }
+    }
+
+    private suspend fun executeProactive(conversation: Conversation, trigger: AutonomousTrigger, now: LocalDateTime): Int {
+        return try {
+            coroutineScope {
+                val job = currentCoroutineContext().job
+                if (proactiveJobs.putIfAbsent(conversation.id, job) != null) {
+                    diagnostics.record(conversation.id, ChatTraceKind.BUSY)
+                    return@coroutineScope 0
+                }
+                try {
+                    conversationLocks.getOrPut(conversation.id) { Mutex() }.withLock {
+                        if ((activeUserTurns[conversation.id]?.get() ?: 0) > 0) {
+                            diagnostics.record(conversation.id, ChatTraceKind.BUSY)
+                            return@withLock 0
+                        }
+                        markActive(conversation.id, +1)
+                        try {
+                            when (conversation.type) {
+                                ConversationType.DIRECT -> runDirectProactiveTurn(conversation, now)
+                                ConversationType.GROUP -> runAutonomousSession(conversation, trigger)
+                            }
+                        } finally {
+                            markActive(conversation.id, -1)
+                        }
+                    }
+                } finally {
+                    proactiveJobs.remove(conversation.id, job)
+                }
+            }
+        } catch (error: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            // A new user message cancels just this child, leaving other conversations eligible.
+            if (conversation.type == ConversationType.DIRECT) diagnostics.record(conversation.id, ChatTraceKind.CANCELLED)
+            0
+        }
+    }
+
+    suspend fun estimatedNextProactiveAt(conversation: Conversation): LocalDateTime {
+        val now = LocalDateTime.now()
+        val settings = settingsRepository.settings.first()
+        val eligible = AdaptiveProactivePolicy.eligibleAt(
+            repository.chatEngagement(conversation.id, now), now,
+            maxOf(settings.proactiveMinimumIntervalMinutes, conversation.minimumSilenceMinutes), settings.adaptiveProactiveEnabled,
+        )
+        return maxOf(conversation.nextProactiveAt, eligible)
+    }
+
+    private suspend fun runDirectProactiveTurn(conversation: Conversation, now: LocalDateTime): Int {
         val agent = repository.getConversationAgents(conversation.id).firstOrNull { it.enabled }
-        val key = agent?.let { secretStore.readApiKey(it.id) }.orEmpty()
-        if (agent == null || key.isBlank()) {
+        val key = agent?.let { keyOrNull(it) }
+        if (agent == null || key == null) {
+            diagnostics.record(conversation.id, ChatTraceKind.MISSING_KEY, agent?.name.orEmpty())
             repository.scheduleNextProactive(conversation.id, nextEligibleAt(conversation, now))
             return 0
         }
@@ -443,129 +623,24 @@ class ConversationOrchestrator(
             allowTools = false,
         )
         val saved = if (result.decision == AgentTurnDecision.REPLY) {
-            saveAgentReplies(
-                conversation = conversation,
-                agentId = agent.id,
-                turn = result,
-                userParticipated = false,
-            )
+            saveAgentReplies(conversation = conversation, agentId = agent.id, turn = result, userParticipated = false)
         } else 0
+        traceTurn(conversation.id, agent, result, saved)
         repository.scheduleNextProactive(conversation.id, nextEligibleAt(conversation, LocalDateTime.now()))
         return saved
     }
 
-    suspend fun runAutonomousSession(
-        conversation: Conversation,
-        now: LocalDateTime = LocalDateTime.now(),
-    ): Int {
+    private suspend fun runAutonomousSession(conversation: Conversation, trigger: AutonomousTrigger): Int {
         val agents = repository.getConversationAgents(conversation.id).filter { it.enabled }
         if (agents.isEmpty()) {
-            repository.scheduleNextProactive(conversation.id, nextEligibleAt(conversation, now))
+            repository.scheduleNextProactive(conversation.id, nextEligibleAt(conversation, LocalDateTime.now()))
             return 0
         }
-        val budget = conversation.maxAutonomousMessages.coerceIn(1, 20)
-        var session = AutonomousSession(
-            id = "autonomous-${UUID.randomUUID()}",
-            conversationId = conversation.id,
-            trigger = AutonomousTrigger.BACKGROUND,
-            maxMessages = budget,
-            usedMessages = 0,
-            consecutivePasses = 0,
-            userParticipated = false,
-            status = AutonomousSessionStatus.RUNNING,
-            startedAt = now,
-        )
-        repository.saveAutonomousSession(session)
-        var lastAgentId: String? = null
-        var attempts = 0
-        var preferredAgentIds = emptySet<String>()
-        var endedNaturally = false
-        val maxAttempts = budget + agents.size * 2
-        try {
-            while (session.remainingMessages > 0 && session.consecutivePasses < MAX_CONSECUTIVE_PASSES && attempts < maxAttempts) {
-            val agent = ConversationTurnPolicy.nextRandomCandidate(
-                agents = agents,
-                lastAgentId = lastAgentId,
-                preferredAgentIds = preferredAgentIds,
-            )
-            preferredAgentIds = preferredAgentIds - agent.id
-            attempts++
-            val key = secretStore.readApiKey(agent.id)
-            if (key.isBlank()) {
-                session = session.copy(consecutivePasses = session.consecutivePasses + 1)
-                repository.saveAutonomousSession(session)
-                continue
-            }
-            lastAgentId = agent.id
-            val attempted = runCatching {
-                requestTurn(
-                    agent = agent,
-                    conversation = conversation,
-                    allAgents = agents,
-                    apiKey = key,
-                    remaining = session.remainingMessages,
-                    userParticipated = false,
-                    proactiveTurn = session.usedMessages == 0,
-                    allowTools = false,
-                )
-            }
-            if (attempted.isFailure) {
-                attempted.exceptionOrNull()?.let { if (it is CancellationException) throw it }
-                session = session.copy(consecutivePasses = session.consecutivePasses + 1)
-                repository.saveAutonomousSession(session)
-                continue
-            }
-            val result = attempted.getOrThrow()
-            when (result.decision) {
-                AgentTurnDecision.PASS -> session = session.copy(consecutivePasses = session.consecutivePasses + 1)
-                AgentTurnDecision.END -> {
-                    endedNaturally = true
-                    break
-                }
-                AgentTurnDecision.REPLY -> {
-                    if (result.replies.isEmpty()) {
-                        session = session.copy(consecutivePasses = session.consecutivePasses + 1)
-                    } else {
-                        val saved = saveAgentReplies(
-                            conversation = conversation,
-                            agentId = agent.id,
-                            turn = result,
-                            sessionId = session.id,
-                            userParticipated = false,
-                            maxMessages = session.remainingMessages,
-                        )
-                        session = session.copy(usedMessages = session.usedMessages + saved, consecutivePasses = 0)
-                        preferredAgentIds = preferredAgentIds + result.mentionedAgentIds
-                    }
-                }
-            }
-                repository.saveAutonomousSession(session)
-            }
-            if (session.usedMessages > 0 && !endedNaturally) {
-                val closing = appendNaturalClosure(
-                    conversation = conversation,
-                    agents = agents,
-                    session = session,
-                    lastAgentId = lastAgentId,
-                    preferredAgentIds = preferredAgentIds,
-                    userParticipated = false,
-                )
-                session = closing.session
-                lastAgentId = closing.lastAgentId
-                repository.saveAutonomousSession(session)
-            }
-        } catch (error: CancellationException) {
-            withContext(NonCancellable) {
-                repository.saveAutonomousSession(
-                    session.copy(status = AutonomousSessionStatus.FINISHED, endedAt = LocalDateTime.now()),
-                )
-            }
-            throw error
-        }
-        session = session.copy(status = AutonomousSessionStatus.FINISHED, endedAt = LocalDateTime.now())
-        repository.saveAutonomousSession(session)
+        val result = runGroupRounds(conversation, agents, agents, trigger)
         repository.scheduleNextProactive(conversation.id, nextEligibleAt(conversation, LocalDateTime.now()))
-        return session.usedMessages
+        if (result.usedMessages == 0 && result.skipped.isNotEmpty()) error(missingKeyMessage(result.skipped))
+        if (result.usedMessages == 0) result.lastFailure?.let { throw it }
+        return result.usedMessages
     }
 
     private suspend fun appendNaturalClosure(
@@ -575,9 +650,9 @@ class ConversationOrchestrator(
         lastAgentId: String?,
         preferredAgentIds: Set<String>,
         userParticipated: Boolean,
-    ): ClosingTurnResult {
-        val shuffled = agents.shuffled()
-        val ordered = shuffled.sortedBy { agent ->
+        activeAgentIds: Set<String>,
+    ): AutonomousSession {
+        val ordered = agents.filter { it.id in activeAgentIds }.shuffled().sortedBy { agent ->
             when {
                 agent.id in preferredAgentIds -> 0
                 agent.id != lastAgentId -> 1
@@ -585,9 +660,8 @@ class ConversationOrchestrator(
             }
         }
         ordered.forEach { agent ->
-            val key = secretStore.readApiKey(agent.id)
-            if (key.isBlank()) return@forEach
-            val attempted = runCatching {
+            val key = keyOrNull(agent) ?: return@forEach
+            val turn = try {
                 requestTurn(
                     agent = agent,
                     conversation = conversation,
@@ -598,12 +672,20 @@ class ConversationOrchestrator(
                     closingTurn = true,
                     allowTools = false,
                 )
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                diagnostics.record(conversation.id, ChatTraceKind.REQUEST_FAILED, agent.name)
+                return@forEach
             }
-            attempted.exceptionOrNull()?.let { error ->
-                if (error is CancellationException) throw error
+            if (turn.decision != AgentTurnDecision.REPLY) {
+                traceTurn(conversation.id, agent, turn, 0)
+                return@forEach
             }
-            val turn = attempted.getOrNull() ?: return@forEach
-            if (turn.decision != AgentTurnDecision.REPLY || turn.replies.isEmpty()) return@forEach
+            if (turn.replies.isEmpty()) {
+                saveToolReceipts(conversation, turn.toolResults, session.id, userParticipated)
+                return@forEach
+            }
             val saved = saveAgentReplies(
                 conversation = conversation,
                 agentId = agent.id,
@@ -612,14 +694,10 @@ class ConversationOrchestrator(
                 userParticipated = userParticipated,
                 maxMessages = GroupConversationCadence.EXTRA_CLOSING_MESSAGES,
             )
-            if (saved > 0) {
-                return ClosingTurnResult(
-                    session = session.copy(usedMessages = session.usedMessages + saved, consecutivePasses = 0),
-                    lastAgentId = agent.id,
-                )
-            }
+            diagnostics.record(conversation.id, ChatTraceKind.REPLY, agent.name, saved)
+            if (saved > 0) return session.copy(usedMessages = session.usedMessages + saved, consecutivePasses = 0)
         }
-        return ClosingTurnResult(session, lastAgentId)
+        return session
     }
 
     private suspend fun requestAgent(
@@ -631,13 +709,15 @@ class ConversationOrchestrator(
         userParticipated: Boolean,
         supplementalMemory: String = "",
         proactiveTurn: Boolean = false,
+        firstGroupPass: Boolean = false,
         explicitlyMentioned: Boolean = false,
         closingTurn: Boolean = false,
         allowTools: Boolean,
         allowContextReads: Boolean = true,
+        localContextCache: MutableMap<Int, String> = HashMap(),
     ): AiCompletion {
         val settings = settingsRepository.settings.first()
-        val contextBudget = com.jingjing.xinyu.domain.ai.AiContextBudget(settings.aiContextCharacters)
+        val contextBudget = AiContextBudget(settings.aiContextCharacters)
         val preferences = ChatReplyPreferencesCodec.decode(settings.chatReplyPreferencesJson)
         val maxReplyCharacters = when (conversation.type) {
             ConversationType.DIRECT -> preferences.privateLimit(agent.id)
@@ -654,21 +734,22 @@ class ConversationOrchestrator(
             null -> ""
         }
         val promptContext = ConversationPromptContext(
-                userName = settings.userName,
-                conversationTitle = conversation.title,
-                conversationType = conversation.type,
-                memberNames = allAgents.map { it.name },
-                remainingAutonomousMessages = remaining,
-                userParticipated = userParticipated,
-                proactiveTurn = proactiveTurn,
-                closingTurn = closingTurn,
-                explicitlyMentioned = explicitlyMentioned,
-                latestSenderKind = latestMessage?.senderKind,
-                latestSenderName = latestSenderName,
-                maxReplyCharacters = maxReplyCharacters,
-                currentDateTime = currentTime.toLocalDateTime(),
-                timeZoneId = currentTime.zone.id,
-            )
+            userName = settings.userName,
+            conversationTitle = conversation.title,
+            conversationType = conversation.type,
+            memberNames = allAgents.map { it.name },
+            remainingAutonomousMessages = remaining,
+            userParticipated = userParticipated,
+            proactiveTurn = proactiveTurn,
+            firstGroupPass = firstGroupPass,
+            closingTurn = closingTurn,
+            explicitlyMentioned = explicitlyMentioned,
+            latestSenderKind = latestMessage?.senderKind,
+            latestSenderName = latestSenderName,
+            maxReplyCharacters = maxReplyCharacters,
+            currentDateTime = currentTime.toLocalDateTime(),
+            timeZoneId = currentTime.zone.id,
+        )
         val prompt = PromptComposer.composeStable(agent) + if (agent.isPrimary) {
             "\n\n【用户选择的陪伴距离】${settings.companionMode.displayName}：${settings.companionMode.guidance}"
         } else ""
@@ -685,21 +766,27 @@ class ConversationOrchestrator(
             historyMaxCharacters = contextBudget.history,
             canUseAgentMemoryTools = true,
         )
-        val stableLocalContext = buildString {
-            val roleMemories = repository.agentMemoryContext(
-                agentId = agent.id,
-                maxCharacters = (contextBudget.memories - 100).coerceAtLeast(100),
-            )
-            if (roleMemories.isNotBlank()) {
-                appendLine("[当前角色自己的记忆库；内容可由用户查看和修改]")
-                appendLine(roleMemories)
-            }
-            if (agent.id == PRIMARY_AGENT_ID) {
-                if (isNotEmpty()) appendLine()
-                append(repository.contextForAi(
-                    maxCharacters = contextBudget.references - supplementalMemory.length,
-                    referenceDate = com.jingjing.xinyu.domain.time.logicalDate(currentTime.toLocalDateTime()), recentDays = settings.aiRecentDays,
-                ))
+        val referenceCharacters = contextBudget.references - supplementalMemory.length
+        val stableLocalContext = localContextCache.getOrPut(referenceCharacters) {
+            buildString {
+                val roleMemories = repository.agentMemoryContext(
+                    agentId = agent.id,
+                    maxCharacters = (contextBudget.memories - 100).coerceAtLeast(100),
+                )
+                if (roleMemories.isNotBlank()) {
+                    appendLine("[当前角色自己的记忆库；内容可由用户查看和修改]")
+                    appendLine(roleMemories)
+                }
+                if (agent.id == PRIMARY_AGENT_ID) {
+                    if (isNotEmpty()) appendLine()
+                    append(
+                        repository.contextForAi(
+                            maxCharacters = referenceCharacters,
+                            referenceDate = logicalDate(currentTime.toLocalDateTime()),
+                            recentDays = settings.aiRecentDays,
+                        ),
+                    )
+                }
             }
         }
         val dynamicMemory = buildString {
@@ -727,6 +814,24 @@ class ConversationOrchestrator(
         )
     }
 
+    private suspend fun keyOrNull(agent: AgentProfile): String? = apiKeyForAgent(agent)
+
+    private fun traceTurn(conversationId: String, agent: AgentProfile, turn: AgentReplyAttempt, saved: Int) {
+        val kind = when {
+            saved > 0 -> ChatTraceKind.REPLY
+            turn.decision == AgentTurnDecision.END -> ChatTraceKind.END
+            else -> ChatTraceKind.PASS
+        }
+        diagnostics.record(conversationId, kind, agent.name, saved)
+    }
+
+    private suspend fun missingKeyMessage(agents: Collection<AgentProfile>): String {
+        val grouped = agents.groupBy { secretStore.apiKeyState(it.id, it.baseUrl) }
+        return grouped.entries.joinToString("；") { (state, roles) ->
+            missingApiKeyMessage(state, roles.joinToString("、") { it.name })
+        }
+    }
+
     private data class AgentReplyAttempt(
         val decision: AgentTurnDecision,
         val replies: List<String>,
@@ -735,25 +840,24 @@ class ConversationOrchestrator(
         val toolResults: List<ToolExecution> = emptyList(),
     )
 
-    private data class ClosingTurnResult(
-        val session: AutonomousSession,
-        val lastAgentId: String?,
-    )
-
     private suspend fun nextEligibleAt(conversation: Conversation, from: LocalDateTime): LocalDateTime {
         val settings = settingsRepository.settings.first()
         val engagement = repository.chatEngagement(conversation.id, from)
-        return from.plusMinutes(AdaptiveProactivePolicy.intervalMinutes(engagement, from,
-            maxOf(settings.proactiveMinimumIntervalMinutes, conversation.minimumSilenceMinutes), settings.adaptiveProactiveEnabled))
+        return from.plusMinutes(
+            AdaptiveProactivePolicy.intervalMinutes(
+                engagement, from,
+                maxOf(settings.proactiveMinimumIntervalMinutes, conversation.minimumSilenceMinutes), settings.adaptiveProactiveEnabled,
+            ),
+        )
     }
 
     private companion object {
         const val AGENT_MEMORY_TOOL = "save_agent_memory"
         const val MAX_TOOL_CALLS = 4
-        const val MAX_CONSECUTIVE_PASSES = 3
         const val USER_MESSAGE_SETTLE_MILLIS = 650L
         const val MIN_DIRECT_BUBBLE_DELAY_MILLIS = 180L
         const val MAX_DIRECT_BUBBLE_DELAY_MILLIS = 520L
+        const val TRANSIENT_RETRY_MINUTES = 30L
     }
 }
 

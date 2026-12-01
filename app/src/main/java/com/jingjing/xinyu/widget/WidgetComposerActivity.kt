@@ -53,6 +53,7 @@ import com.jingjing.xinyu.domain.chat.SenderKind
 import com.jingjing.xinyu.domain.model.CalendarItem
 import com.jingjing.xinyu.ui.theme.XinyuTheme
 import com.jingjing.xinyu.ui.components.MarkdownText
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -105,8 +106,16 @@ class WidgetComposerActivity : ComponentActivity() {
                         WujianWidgetProvider.refreshNow(this@WidgetComposerActivity.applicationContext)
                     },
                     onSendChat = { text ->
-                        container.conversationOrchestrator.sendUserMessage(PRIMARY_CONVERSATION_ID, text)
-                        WujianWidgetProvider.refreshNow(this@WidgetComposerActivity.applicationContext)
+                        // The reply runs in the application scope: closing this sheet only stops waiting,
+                        // it does not cancel the request or lose the companion's answer.
+                        val appContext = this@WidgetComposerActivity.applicationContext
+                        container.applicationScope.async {
+                            try {
+                                container.conversationOrchestrator.sendUserMessage(PRIMARY_CONVERSATION_ID, text)
+                            } finally {
+                                runCatching { WujianWidgetProvider.refreshNow(appContext) }
+                            }
+                        }.await()
                     },
                 )
             }

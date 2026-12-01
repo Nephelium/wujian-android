@@ -8,6 +8,24 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface EntryDao {
+    @Query("SELECT EXISTS(SELECT 1 FROM journal_periods WHERE endDate = :end AND weekly = :weekly)")
+    suspend fun generated(end: String, weekly: Boolean): Boolean
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun markGenerated(period: JournalPeriodEntity): Long
+
+    @Query("SELECT * FROM journal_periods")
+    suspend fun periods(): List<JournalPeriodEntity>
+
+    @Query("DELETE FROM journal_periods")
+    suspend fun clearPeriods()
+
+    @Query("SELECT * FROM entries WHERE logicalDate BETWEEN :start AND :end AND origin != 'DEMO' ORDER BY logicalDate DESC, updatedAt DESC")
+    suspend fun contextEntries(start: String, end: String): List<EntryEntity>
+
+    @Query("SELECT count(*) FROM entries WHERE kind = 'JOURNAL' AND isAiDraft = 0 AND origin != 'DEMO'")
+    suspend fun journalCount(): Int
+
     @Query("SELECT * FROM entries ORDER BY updatedAt DESC")
     fun observeAll(): Flow<List<EntryEntity>>
 
@@ -20,8 +38,11 @@ interface EntryDao {
     @Query("SELECT * FROM entries WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): EntryEntity?
 
-    @Query("SELECT * FROM entries WHERE logicalDate = :date AND kind = 'JOURNAL' AND isAiDraft = 1 LIMIT 1")
-    suspend fun getAiJournalDraft(date: String): EntryEntity?
+    @Query("SELECT * FROM entries WHERE logicalDate = :date AND kind = 'JOURNAL' AND isAiDraft = 1")
+    suspend fun getAiJournalDrafts(date: String): List<EntryEntity>
+
+    @Query("SELECT COUNT(*) FROM entries WHERE origin = 'USER' AND isAiDraft = 0 AND logicalDate >= :fromDate AND logicalDate <= :toDate")
+    suspend fun countUserEntries(fromDate: String, toDate: String): Int
 
     @Query("SELECT * FROM entries ORDER BY updatedAt DESC")
     suspend fun getAll(): List<EntryEntity>
@@ -44,6 +65,9 @@ interface EntryDao {
 
 @Dao
 interface DailyStateDao {
+    @Query("SELECT * FROM daily_states WHERE date BETWEEN :start AND :end AND source != 'DEMO' ORDER BY date DESC")
+    suspend fun between(start: String, end: String): List<DailyStateEntity>
+
     @Query("SELECT * FROM daily_states ORDER BY date DESC")
     fun observeAll(): Flow<List<DailyStateEntity>>
 
@@ -52,6 +76,9 @@ interface DailyStateDao {
 
     @Query("SELECT * FROM daily_states WHERE date = :date LIMIT 1")
     suspend fun getByDate(date: String): DailyStateEntity?
+
+    @Query("SELECT COUNT(*) FROM daily_states WHERE source IN ('SELF','MIXED') AND date >= :fromDate AND date <= :toDate")
+    suspend fun countUserStates(fromDate: String, toDate: String): Int
 
     @Query("SELECT * FROM daily_states ORDER BY date DESC")
     suspend fun getAll(): List<DailyStateEntity>
@@ -71,6 +98,9 @@ interface DailyStateDao {
 
 @Dao
 interface CalendarItemDao {
+    @Query("SELECT * FROM calendar_items WHERE startsAt >= :start AND startsAt < :end ORDER BY startsAt")
+    suspend fun between(start: String, end: String): List<CalendarItemEntity>
+
     @Query("SELECT * FROM calendar_items ORDER BY startsAt ASC")
     fun observeAll(): Flow<List<CalendarItemEntity>>
 
@@ -93,8 +123,36 @@ interface CalendarItemDao {
     suspend fun deleteById(id: String)
 }
 
+data class ConversationSummary(
+    val conversationId: String,
+    val senderKind: String,
+    val agentId: String?,
+    val preview: String,
+    val unread: Int,
+    val mentions: Int,
+)
+
 @Dao
 interface ChatMessageDao {
+    @Query("SELECT createdAt FROM chat_messages WHERE conversationId = :id ORDER BY createdAt DESC LIMIT 1 OFFSET :offset")
+    suspend fun windowStart(id: String, offset: Int): String?
+
+    @Query("SELECT * FROM chat_messages WHERE conversationId = :id AND createdAt >= :start ORDER BY createdAt, rowid")
+    fun observeSince(id: String, start: String): Flow<List<ChatMessageEntity>>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM chat_messages WHERE conversationId = :id AND createdAt < :start)")
+    suspend fun hasEarlier(id: String, start: String): Boolean
+
+    @Query("""
+        SELECT last.conversationId, last.senderKind, last.agentId, substr(last.text, 1, 34) AS preview,
+            (SELECT count(*) FROM chat_messages m WHERE m.conversationId = c.id AND m.senderKind = 'AGENT' AND m.readAt IS NULL) AS unread,
+            (SELECT count(*) FROM chat_messages m WHERE m.conversationId = c.id AND m.mentionsUser = 1 AND m.readAt IS NULL) AS mentions
+        FROM conversations c JOIN chat_messages last ON last.rowid = (
+            SELECT m.rowid FROM chat_messages m WHERE m.conversationId = c.id ORDER BY m.createdAt DESC, m.rowid DESC LIMIT 1
+        )
+    """)
+    fun observeSummaries(): Flow<List<ConversationSummary>>
+
     @Query("SELECT MAX(createdAt) FROM chat_messages WHERE conversationId = :conversationId AND senderKind = 'USER'")
     suspend fun lastUserAt(conversationId: String): String?
 
@@ -119,8 +177,17 @@ interface ChatMessageDao {
     @Query("SELECT * FROM chat_messages WHERE conversationId = :conversationId ORDER BY createdAt ASC")
     suspend fun getByConversation(conversationId: String): List<ChatMessageEntity>
 
-    @Query("SELECT * FROM chat_messages WHERE conversationId = :conversationId ORDER BY createdAt DESC LIMIT :limit")
+    @Query("SELECT * FROM chat_messages WHERE conversationId = :conversationId ORDER BY createdAt DESC, rowid DESC LIMIT :limit")
     suspend fun getRecent(conversationId: String, limit: Int): List<ChatMessageEntity>
+
+    @Query("SELECT * FROM chat_messages WHERE conversationId IN (:conversationIds) ORDER BY createdAt ASC")
+    suspend fun getForConversations(conversationIds: List<String>): List<ChatMessageEntity>
+
+    @Query("SELECT * FROM chat_messages WHERE conversationId = :conversationId AND createdAt >= :startInclusive AND createdAt < :endExclusive ORDER BY createdAt ASC")
+    suspend fun getBetween(conversationId: String, startInclusive: String, endExclusive: String): List<ChatMessageEntity>
+
+    @Query("SELECT COUNT(*) FROM chat_messages WHERE senderKind = 'USER' AND conversationId IN (SELECT conversationId FROM conversation_members WHERE agentId = :agentId) AND createdAt >= :startInclusive AND createdAt < :endExclusive")
+    suspend fun countUserMessagesBetween(startInclusive: String, endExclusive: String, agentId: String): Int
 
     @Query("SELECT * FROM chat_messages WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): ChatMessageEntity?
@@ -275,9 +342,6 @@ interface AutonomousSessionDao {
     @Query("SELECT * FROM autonomous_sessions WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): AutonomousSessionEntity?
 
-    @Query("SELECT * FROM autonomous_sessions WHERE conversationId = :conversationId AND status = 'RUNNING' ORDER BY startedAt DESC LIMIT 1")
-    suspend fun getRunningForConversation(conversationId: String): AutonomousSessionEntity?
-
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(value: AutonomousSessionEntity)
 
@@ -289,6 +353,12 @@ interface AutonomousSessionDao {
 
     @Query("DELETE FROM autonomous_sessions WHERE conversationId = :conversationId")
     suspend fun deleteByConversation(conversationId: String)
+
+    @Query("UPDATE autonomous_sessions SET status = 'FINISHED', endedAt = :endedAt WHERE status = 'RUNNING' AND startedAt < :startedBefore")
+    suspend fun finishStale(startedBefore: String, endedAt: String)
+
+    @Query("DELETE FROM autonomous_sessions WHERE status != 'RUNNING' AND startedAt < :startedBefore")
+    suspend fun deleteFinishedBefore(startedBefore: String)
 }
 
 @Dao

@@ -78,6 +78,14 @@ fun XinyuApp(
     }
 
     LaunchedEffect(launchTarget) {
+        val targetConversation = launchTarget?.takeIf {
+            it.startsWith(com.jingjing.xinyu.worker.ProactiveChatNotifier.CONVERSATION_TARGET_PREFIX)
+        }?.removePrefix(com.jingjing.xinyu.worker.ProactiveChatNotifier.CONVERSATION_TARGET_PREFIX)
+        if (!targetConversation.isNullOrBlank()) {
+            navController.navigate(AppDestination.Conversation.createRoute(targetConversation)) { launchSingleTop = true }
+            onLaunchTargetConsumed()
+            return@LaunchedEffect
+        }
         if (launchTarget == com.jingjing.xinyu.widget.WujianWidgetProvider.TARGET_COMPANION) {
             navController.navigate(AppDestination.Conversation.createRoute(PRIMARY_CONVERSATION_ID)) {
                 launchSingleTop = true

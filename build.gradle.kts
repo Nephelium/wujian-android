@@ -7,7 +7,10 @@ plugins {
 
 // Java's Windows argument-file handling can corrupt non-ASCII classpath entries.
 // Keep rebuildable outputs in an ASCII-only Gradle cache path while source stays here.
-val wujianBuildRoot = gradle.gradleUserHomeDir.resolve("wujian-build")
+val checkoutId = java.security.MessageDigest.getInstance("SHA-256")
+    .digest(rootDir.canonicalPath.toByteArray(Charsets.UTF_8))
+    .take(8).joinToString("") { "%02x".format(it) }
+val wujianBuildRoot = gradle.gradleUserHomeDir.resolve("wujian-build/$checkoutId")
 layout.buildDirectory.set(wujianBuildRoot.resolve("root"))
 
 subprojects {

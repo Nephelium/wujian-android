@@ -69,6 +69,7 @@ import com.jingjing.xinyu.ui.theme.Sage
 import com.jingjing.xinyu.ui.theme.SageMist
 import com.jingjing.xinyu.ui.theme.SkyMist
 import com.jingjing.xinyu.ui.home.CalendarItemEditorDialog
+import com.jingjing.xinyu.ui.home.CalendarItemDialogSaver
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.YearMonth
@@ -83,7 +84,7 @@ fun FunctionalCalendarScreen(viewModel: AppViewModel) {
     var selectedDate by rememberSaveable { mutableStateOf(logicalDate(LocalDateTime.now())) }
     var visibleMonth by rememberSaveable { mutableStateOf(YearMonth.from(selectedDate)) }
     var showEventEditor by rememberSaveable { mutableStateOf(false) }
-    var editingEvent by remember { mutableStateOf<CalendarItem?>(null) }
+    var editingEvent by rememberSaveable(stateSaver = CalendarItemDialogSaver) { mutableStateOf<CalendarItem?>(null) }
     var pendingDeleteEvent by remember { mutableStateOf<CalendarItem?>(null) }
     val stateMap = states.associateBy { it.date }
     val selectedState = stateMap[selectedDate]
@@ -95,6 +96,7 @@ fun FunctionalCalendarScreen(viewModel: AppViewModel) {
     if (showEventEditor) {
         CalendarItemEditorDialog(
             initial = editingEvent,
+            defaultDate = selectedDate,
             onDismiss = { showEventEditor = false; editingEvent = null },
             onSave = { item ->
                 viewModel.saveCalendarItem(item) {
@@ -142,9 +144,9 @@ fun FunctionalCalendarScreen(viewModel: AppViewModel) {
         Spacer(Modifier.height(18.dp))
         SoftCard(modifier = Modifier.fillMaxWidth(), containerColor = MaterialTheme.colorScheme.surface) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { visibleMonth = visibleMonth.minusMonths(1) }) { Text("‹", style = MaterialTheme.typography.headlineMedium) }
+                IconButton(modifier = Modifier.semantics { contentDescription = "上个月" }, onClick = { visibleMonth = visibleMonth.minusMonths(1) }) { Text("‹", style = MaterialTheme.typography.headlineMedium) }
                 Text(visibleMonth.format(DateTimeFormatter.ofPattern("yyyy年 M月")), style = MaterialTheme.typography.titleLarge)
-                IconButton(onClick = { visibleMonth = visibleMonth.plusMonths(1) }) { Text("›", style = MaterialTheme.typography.headlineMedium) }
+                IconButton(modifier = Modifier.semantics { contentDescription = "下个月" }, onClick = { visibleMonth = visibleMonth.plusMonths(1) }) { Text("›", style = MaterialTheme.typography.headlineMedium) }
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("${states.count { YearMonth.from(it.date) == visibleMonth }} 天留下了心情", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -277,13 +279,10 @@ private fun DayCell(
             Text(date.dayOfMonth.toString(), color = if (selected || today) colors.primary else colors.onSurface,
                 style = MaterialTheme.typography.labelLarge, fontWeight = if (selected || today) FontWeight.Bold else FontWeight.Normal)
             if (state != null) MoodPebble(state.mood, Modifier.size(28.dp))
-            else Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
-                Box(Modifier.size(3.dp).background(colors.outlineVariant, androidx.compose.foundation.shape.CircleShape))
-            }
+            else Spacer(Modifier.size(28.dp))
             Row(Modifier.height(5.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                 if (hasJournal) Box(Modifier.size(4.dp).background(Sage, androidx.compose.foundation.shape.CircleShape))
                 if (hasEvent) Box(Modifier.size(4.dp).background(colors.primary, androidx.compose.foundation.shape.CircleShape))
-                if (today && !hasJournal && !hasEvent) Box(Modifier.size(4.dp).background(colors.primary, androidx.compose.foundation.shape.CircleShape))
             }
         }
     }
@@ -305,7 +304,7 @@ private fun HeatLegend() {
                 }
             }
         }
-        Text("小圆点标记日记与日程 · 轻点日期看完整状态", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        Text("绿点表日记 · 主题色点表日程", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
     }
 }

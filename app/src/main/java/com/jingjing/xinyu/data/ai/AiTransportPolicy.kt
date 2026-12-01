@@ -19,8 +19,11 @@ internal object AiTransportPolicy {
     fun imageInputCapability(baseUrl: String, model: String): ImageInputCapability {
         if (!isOfficialDeepSeek(baseUrl)) return ImageInputCapability.UNKNOWN
         return when (model.lowercase(Locale.ROOT)) {
-            com.jingjing.xinyu.data.settings.DEEPSEEK_V41_MODEL, "deepseek-v4-flash-vision-exp" -> ImageInputCapability.SUPPORTED
-            "deepseek-chat", "deepseek-reasoner", "deepseek-v4-flash", "deepseek-v4-pro" -> ImageInputCapability.UNSUPPORTED
+            // deepseek-flash is V4.1 Flash with native vision; the vision-exp alias routes there too.
+            com.jingjing.xinyu.data.settings.DEEPSEEK_DEFAULT_MODEL,
+            com.jingjing.xinyu.data.settings.LEGACY_DEEPSEEK_V41_MODEL,
+            "deepseek-v4-flash-vision-exp" -> ImageInputCapability.SUPPORTED
+            "deepseek-chat", "deepseek-reasoner", "deepseek-v4-pro" -> ImageInputCapability.UNSUPPORTED
             else -> ImageInputCapability.UNKNOWN
         }
     }

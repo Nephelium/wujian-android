@@ -30,6 +30,7 @@ class SettingsRepository(private val context: Context) {
         val quietStart = stringPreferencesKey("quiet_start")
         val quietEnd = stringPreferencesKey("quiet_end")
         val journalGenerationEnabled = booleanPreferencesKey("journal_generation_enabled")
+        val journalFrequency = stringPreferencesKey("journal_frequency")
         val adaptiveProactiveEnabled = booleanPreferencesKey("adaptive_proactive_enabled")
         val proactiveChatEnabled = booleanPreferencesKey("proactive_chat_enabled")
         val proactiveMinimumIntervalMinutes = intPreferencesKey("proactive_minimum_interval_minutes")
@@ -67,7 +68,9 @@ class SettingsRepository(private val context: Context) {
             preferences[Keys.quietHoursEnabled] = updated.quietHoursEnabled
             preferences[Keys.quietStart] = updated.quietStart
             preferences[Keys.quietEnd] = updated.quietEnd
-            preferences[Keys.journalGenerationEnabled] = updated.journalGenerationEnabled
+            preferences[Keys.journalFrequency] = updated.journalFrequency.name
+            // Kept so an older build installed over this one still reads a sensible on/off value.
+            preferences[Keys.journalGenerationEnabled] = updated.journalFrequency != JournalFrequency.OFF
             preferences[Keys.proactiveChatEnabled] = updated.proactiveChatEnabled
             preferences[Keys.adaptiveProactiveEnabled] = updated.adaptiveProactiveEnabled
             preferences[Keys.proactiveMinimumIntervalMinutes] = updated.proactiveMinimumIntervalMinutes.coerceAtLeast(120)
@@ -110,7 +113,7 @@ class SettingsRepository(private val context: Context) {
             quietHoursEnabled = preferences[Keys.quietHoursEnabled] ?: true,
             quietStart = preferences[Keys.quietStart] ?: "01:00",
             quietEnd = preferences[Keys.quietEnd] ?: "11:00",
-            journalGenerationEnabled = preferences[Keys.journalGenerationEnabled] ?: true,
+            journalFrequency = JournalFrequency.fromStored(preferences[Keys.journalFrequency], preferences[Keys.journalGenerationEnabled]),
             proactiveChatEnabled = preferences[Keys.proactiveChatEnabled] ?: false,
             adaptiveProactiveEnabled = preferences[Keys.adaptiveProactiveEnabled] ?: true,
             proactiveMinimumIntervalMinutes = (preferences[Keys.proactiveMinimumIntervalMinutes] ?: 120).coerceAtLeast(120),

@@ -10,6 +10,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 @Database(
     entities = [
         EntryEntity::class,
+        JournalPeriodEntity::class,
         DailyStateEntity::class,
         CalendarItemEntity::class,
         ChatMessageEntity::class,
@@ -21,8 +22,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ConversationMemberEntity::class,
         AutonomousSessionEntity::class,
     ],
-    version = 3,
-    exportSchema = false,
+    version = 4,
+    exportSchema = true,
 )
 abstract class WujianDatabase : RoomDatabase() {
     abstract fun entryDao(): EntryDao
@@ -47,9 +48,32 @@ abstract class WujianDatabase : RoomDatabase() {
                 WujianDatabase::class.java,
                 "wujian.db",
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
                 .also { instance = it }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("ALTER TABLE entries ADD COLUMN origin TEXT NOT NULL DEFAULT 'USER'")
+                database.execSQL("CREATE TABLE journal_periods (endDate TEXT NOT NULL, weekly INTEGER NOT NULL, PRIMARY KEY(endDate, weekly))")
+                inferLegacyJournalMetadata(database)
+            }
+        }
+
+        /** v1–v3 databases and archives did not carry authorship or a separate generation ledger. */
+        fun inferLegacyJournalMetadata(db: SupportSQLiteDatabase) {
+            db.execSQL("""UPDATE entries SET origin = 'DEMO' WHERE revision = 0 AND id IN
+                ('journal-today','note-research','idea-window','journal-week','journal-showcase-051')""")
+            db.execSQL("""UPDATE entries SET origin = 'AI' WHERE isAiDraft = 1 OR
+                (revision = 0 AND id IN (SELECT targetId FROM ai_action_logs WHERE toolName = 'create_entry'))""")
+            db.execSQL("""INSERT OR IGNORE INTO journal_periods SELECT logicalDate,
+                CASE WHEN tagsJson LIKE '%"AI 周记"%' THEN 1 ELSE 0 END FROM entries
+                WHERE tagsJson LIKE '%"AI 周记"%' OR tagsJson LIKE '%"AI 草稿"%'""")
+            db.execSQL("""UPDATE daily_states SET source = 'DEMO' WHERE source = 'MIXED'
+                AND mood = 1 AND energy = 3 AND stress = 2 AND social = 2 AND sleep = 3
+                AND abs(confidence - 0.78) < 0.0001 AND note = ''
+                AND date IN (SELECT logicalDate FROM entries WHERE id IN ('journal-today','journal-showcase-051'))""")
         }
 
         val MIGRATION_1_2: Migration = object : Migration(1, 2) {

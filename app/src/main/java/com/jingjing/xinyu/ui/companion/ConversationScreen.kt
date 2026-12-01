@@ -59,6 +59,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import com.jingjing.xinyu.domain.chat.ChatTraceKind
+import com.jingjing.xinyu.domain.chat.ChatTraceEvent
+import com.jingjing.xinyu.data.settings.CompanionMode
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
@@ -100,8 +106,12 @@ fun ConversationScreen(
         ChatReplyPreferencesCodec.decode(settings.chatReplyPreferencesJson)
     }
     val replyingIds by viewModel.replyingConversationIds.collectAsStateWithLifecycle()
-    val messages by viewModel.observeConversationMessages(conversationId).collectAsStateWithLifecycle(initialValue = emptyList())
-    val memberIds by viewModel.observeConversationMemberIds(conversationId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val diagnostics by viewModel.chatDiagnostics.collectAsStateWithLifecycle()
+    var windowSize by rememberSaveable(conversationId) { mutableStateOf(100) }
+    val window by remember(conversationId, windowSize) { viewModel.conversationWindow(conversationId, windowSize) }
+        .collectAsStateWithLifecycle(initialValue = com.jingjing.xinyu.data.ConversationWindow())
+    val messages = window.messages
+    val memberIds by remember(conversationId) { viewModel.observeConversationMemberIds(conversationId) }.collectAsStateWithLifecycle(initialValue = emptyList())
     val conversation = allConversations.firstOrNull { it.id == conversationId }
     val agentMap = allAgents.associateBy { it.id }
     val replying = conversationId in replyingIds
@@ -113,6 +123,8 @@ fun ConversationScreen(
     var initialPositioned by remember(conversationId) { mutableStateOf(false) }
     var previousMessageCount by remember(conversationId) { mutableStateOf(0) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showDiagnostics by rememberSaveable { mutableStateOf(false) }
+    var nextProactiveAt by remember(conversationId) { mutableStateOf<LocalDateTime?>(null) }
     var showMentionPicker by rememberSaveable { mutableStateOf(false) }
     var confirmDisband by rememberSaveable { mutableStateOf(false) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -120,7 +132,17 @@ fun ConversationScreen(
     }
 
     LaunchedEffect(conversationId) { viewModel.markConversationRead(conversationId) }
-    LaunchedEffect(messages.size) {
+    LaunchedEffect(showSettings, conversation, settings.proactiveMinimumIntervalMinutes, settings.adaptiveProactiveEnabled) {
+        if (showSettings && conversation != null) nextProactiveAt = viewModel.estimatedNextProactiveAt(conversation)
+    }
+    var lastMessageId by remember(conversationId) { mutableStateOf<String?>(null) }
+    LaunchedEffect(messages.size, messages.lastOrNull()?.id) {
+        val newest = messages.lastOrNull()?.id ?: return@LaunchedEffect
+        if (lastMessageId == newest) {
+            previousMessageCount = messages.size
+            return@LaunchedEffect
+        }
+        lastMessageId = newest
         val lastVisibleIndex = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
         when (
             ConversationScrollPolicy.decide(
@@ -180,6 +202,11 @@ fun ConversationScreen(
                     IconButton(onClick = { showSettings = true }) { Icon(Icons.Filled.Settings, "会话设置") }
                 }
             }
+            if (window.hasEarlier && listState.firstVisibleItemIndex < 2) {
+                TextButton(onClick = { windowSize = messages.size + 100 }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                    Text("查看更早的消息")
+                }
+            }
             LazyColumn(
                 state = listState,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -207,7 +234,7 @@ fun ConversationScreen(
                 }
             }
             if (!replying && messages.lastOrNull()?.senderKind == SenderKind.USER) {
-                TextButton(onClick = { viewModel.sendConversationMessage(conversationId, "", retryOnly = true) }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                TextButton(onClick = { viewModel.sendConversationMessage(conversationId, "", retryOnly = true, retryMessageId = messages.lastOrNull()?.id) }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
                     Text("继续回复")
                 }
             }
@@ -304,6 +331,11 @@ fun ConversationScreen(
             allAgents = allAgents,
             initialMemberIds = memberIds,
             replyPreferences = replyPreferences,
+            replying = replying,
+            automaticEnabled = settings.proactiveChatEnabled && settings.companionMode != CompanionMode.QUIET,
+            nextProactiveAt = nextProactiveAt,
+            onTryNow = { viewModel.tryProactiveNow(conversationId) },
+            onShowDiagnostics = { showDiagnostics = true },
             onDismiss = { showSettings = false },
             onSave = { updated, updatedMembers, replyLimits ->
                 viewModel.updateConversation(updated, updatedMembers)
@@ -315,6 +347,23 @@ fun ConversationScreen(
             onDisband = if (conversation.type == ConversationType.GROUP) {
                 { showSettings = false; confirmDisband = true }
             } else null,
+        )
+    }
+    if (showDiagnostics) {
+        AlertDialog(
+            onDismissRequest = { showDiagnostics = false },
+            title = { Text(stringResource(R.string.proactive_diagnostics)) },
+            text = {
+                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(stringResource(R.string.proactive_diagnostics_hint), style = MaterialTheme.typography.bodySmall)
+                    val recent = diagnostics[conversationId].orEmpty()
+                    if (recent.isEmpty()) Text(stringResource(R.string.proactive_diagnostics_empty))
+                    recent.asReversed().forEach { event ->
+                        Text(traceDescription(event), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showDiagnostics = false }) { Text("完成") } },
         )
     }
     if (confirmDisband) {
@@ -339,11 +388,14 @@ private fun ConversationTimeSeparator(createdAt: java.time.LocalDateTime) {
         modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
         horizontalArrangement = Arrangement.Center,
     ) {
-        Text(
-            text = ConversationTimelinePolicy.formatTimeSeparator(createdAt),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .5f),
-        )
+        Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(12.dp)) {
+            Text(
+                text = ConversationTimelinePolicy.formatTimeSeparator(createdAt),
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 2.dp),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 
@@ -440,6 +492,11 @@ private fun ConversationSettingsDialog(
     allAgents: List<AgentProfile>,
     initialMemberIds: List<String>,
     replyPreferences: ChatReplyPreferences,
+    replying: Boolean,
+    automaticEnabled: Boolean,
+    nextProactiveAt: LocalDateTime?,
+    onTryNow: () -> Unit,
+    onShowDiagnostics: () -> Unit,
     onDismiss: () -> Unit,
     onSave: (Conversation, List<String>, Map<String, Int>) -> Unit,
     onDisband: (() -> Unit)?,
@@ -511,7 +568,7 @@ private fun ConversationSettingsDialog(
                         }
                     }
                     Text("每位角色可在这个总字数内连发多条短消息。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("连续三次无人想接话才会提前结束；剩余 3 条时会自然收束。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(stringResource(R.string.group_first_pass_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -530,6 +587,19 @@ private fun ConversationSettingsDialog(
                     }
                 }
                 Text("需同时开启总设置中的主动聊天；最短间隔不少于 2 小时。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (!automaticEnabled || !conversation.proactiveEnabled) {
+                    Text(stringResource(R.string.proactive_switch_off), style = MaterialTheme.typography.bodySmall)
+                } else if (nextProactiveAt != null) {
+                    Text(stringResource(R.string.proactive_next_at, nextProactiveAt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))), style = MaterialTheme.typography.bodySmall)
+                    Text(stringResource(R.string.proactive_next_hint), style = MaterialTheme.typography.bodySmall)
+                }
+                Text(stringResource(R.string.proactive_try_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = onTryNow, enabled = !replying) {
+                        Text(stringResource(if (replying) R.string.proactive_try_running else R.string.proactive_try_now))
+                    }
+                    TextButton(onClick = onShowDiagnostics) { Text(stringResource(R.string.proactive_diagnostics)) }
+                }
             }
         },
         confirmButton = {
@@ -557,6 +627,27 @@ private fun ConversationSettingsDialog(
             }
         },
     )
+}
+
+@Composable
+private fun traceDescription(event: ChatTraceEvent): String {
+    val description = stringResource(when (event.kind) {
+        ChatTraceKind.STARTED -> R.string.trace_started
+        ChatTraceKind.REPLY -> R.string.trace_reply
+        ChatTraceKind.PASS -> R.string.trace_pass
+        ChatTraceKind.END -> R.string.trace_end
+        ChatTraceKind.MISSING_KEY -> R.string.trace_missing_key
+        ChatTraceKind.REQUEST_FAILED -> R.string.trace_failed
+        ChatTraceKind.FINISHED -> R.string.trace_finished
+        ChatTraceKind.CANCELLED -> R.string.trace_cancelled
+        ChatTraceKind.DISABLED -> R.string.trace_disabled
+        ChatTraceKind.QUIET_HOURS -> R.string.trace_quiet
+        ChatTraceKind.NETWORK -> R.string.trace_network
+        ChatTraceKind.CHARGING -> R.string.trace_charging
+        ChatTraceKind.COOLDOWN -> R.string.trace_cooldown
+        ChatTraceKind.BUSY -> R.string.trace_busy
+    }, event.count)
+    return listOf(event.at.format(DateTimeFormatter.ofPattern("HH:mm:ss")), event.agentName, description).filter(String::isNotBlank).joinToString(" · ")
 }
 
 private fun chatBackground(key: String): Int = when (key.hashCode().absoluteValue % 4) {

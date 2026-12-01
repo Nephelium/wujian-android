@@ -15,8 +15,8 @@ android {
         applicationId = "com.jingjing.xinyu"
         minSdk = 26
         targetSdk = 35
-        versionCode = 17
-        versionName = "0.7.1"
+        versionCode = 20
+        versionName = "0.7.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
@@ -53,6 +53,13 @@ android {
     }
 }
 
+// Room writes one JSON per schema version so migrations can be checked against real history.
+kapt {
+    arguments {
+        arg("room.schemaLocation", "$projectDir/schemas")
+    }
+}
+
 android.applicationVariants.all {
     outputs.all {
         val apkOutput = this as com.android.build.gradle.internal.api.BaseVariantOutputImpl
@@ -83,6 +90,8 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
 
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")

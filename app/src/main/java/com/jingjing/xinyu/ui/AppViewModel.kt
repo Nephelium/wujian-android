@@ -15,13 +15,10 @@ import com.jingjing.xinyu.domain.model.AgentMemory
 import com.jingjing.xinyu.domain.model.AgentMemoryCategory
 import com.jingjing.xinyu.domain.model.AgentMemorySource
 import com.jingjing.xinyu.domain.model.AiActionRecord
-import com.jingjing.xinyu.domain.model.ChatMessage
 import com.jingjing.xinyu.domain.model.DailyState
 import com.jingjing.xinyu.domain.model.Entry
 import com.jingjing.xinyu.domain.model.EntryKind
-import com.jingjing.xinyu.domain.model.MessageStatus
 import com.jingjing.xinyu.domain.model.RichDocument
-import com.jingjing.xinyu.domain.model.Speaker
 import com.jingjing.xinyu.domain.chat.AgentProfile
 import com.jingjing.xinyu.domain.chat.AgentPromptTemplates
 import com.jingjing.xinyu.domain.chat.Conversation
@@ -31,6 +28,7 @@ import com.jingjing.xinyu.domain.chat.CustomAgentTemplate
 import com.jingjing.xinyu.domain.chat.CustomAgentTemplateCodec
 import com.jingjing.xinyu.domain.chat.PRIMARY_CONVERSATION_ID
 import com.jingjing.xinyu.domain.chat.PRIMARY_AGENT_ID
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,6 +39,11 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import com.jingjing.xinyu.data.OrphanScan
+import com.jingjing.xinyu.data.settings.ApiKeyState
 import java.time.LocalDateTime
 import java.util.UUID
 import com.jingjing.xinyu.widget.WujianWidgetProvider
@@ -63,11 +66,6 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
         SharingStarted.WhileSubscribed(5_000),
         emptyList(),
     )
-    val chatMessages: StateFlow<List<ChatMessage>> = repository.chatMessages.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5_000),
-        emptyList(),
-    )
     val aiActions: StateFlow<List<AiActionRecord>> = repository.aiActions.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5_000),
@@ -79,20 +77,34 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
     val conversations: StateFlow<List<Conversation>> = repository.conversations.stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList(),
     )
+    val conversationSummaries = repository.database.chatMessageDao().observeSummaries()
+        .map { summaries -> summaries.associateBy { it.conversationId } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+
     val unreadChatCount: StateFlow<Int> = repository.unreadChatCount.stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5_000), 0,
     )
     val unreadMentionCount: StateFlow<Int> = repository.unreadMentionCount.stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5_000), 0,
     )
-    val settings: StateFlow<AppSettings> = container.settingsRepository.settings.stateIn(
+    val persistedSettings = container.settingsRepository.settings
+    val settings: StateFlow<AppSettings> = persistedSettings.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5_000),
         AppSettings(),
     )
-    val apiKey = MutableStateFlow(container.secretStore.readApiKey())
-    val isAiReplying = MutableStateFlow(false)
-    val replyingConversationIds = MutableStateFlow<Set<String>>(emptySet())
+    /** Ordinary settings and an explicitly edited credential survive navigation within this activity. */
+    val settingsDraft = androidx.compose.runtime.mutableStateOf(AppSettings())
+    val settingsDirty = androidx.compose.runtime.mutableStateOf(false)
+    val pendingKey = androidx.compose.runtime.mutableStateOf<String?>(null)
+    val privateLimitDraft = androidx.compose.runtime.mutableStateOf("")
+    val savingSettings = MutableStateFlow(false)
+    val apiKeyState = MutableStateFlow(ApiKeyState.MISSING)
+    val isTestingConnection = MutableStateFlow(false)
+
+    /** Conversations with a reply in progress, including replies started from the widget. */
+    val replyingConversationIds: StateFlow<Set<String>> = container.conversationOrchestrator.activeConversationIds
+    val chatDiagnostics = container.conversationOrchestrator.diagnostics.snapshots
     val isBackupBusy = MutableStateFlow(false)
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 8)
@@ -101,6 +113,7 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
     private val conversationReplyTokens = mutableMapOf<String, String>()
 
     init {
+        viewModelScope.launch { refreshPrimaryKey() }
         viewModelScope.launch {
             runCatching { container.seedInitialContent() }
                 .onSuccess { WujianWidgetProvider.requestUpdate(container.application) }
@@ -108,10 +121,14 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    private suspend fun refreshPrimaryKey() {
+        val baseUrl = container.settingsRepository.settings.first().baseUrl
+        apiKeyState.value = container.secretStore.apiKeyState(PRIMARY_AGENT_ID, baseUrl)
+    }
+
     fun observeEntry(id: String): Flow<Entry?> = repository.observeEntry(id)
 
-    fun observeConversationMessages(id: String): Flow<List<ConversationMessage>> =
-        repository.observeConversationMessages(id)
+    fun conversationWindow(id: String, size: Int) = repository.conversationWindow(id, size)
 
     fun observeConversationMemberIds(id: String): Flow<List<String>> =
         repository.observeConversationMemberIds(id)
@@ -184,7 +201,7 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
                 require(model.isNotBlank()) { "请填写模型名称" }
                 require(apiKey.isNotBlank()) { "请填写这个角色的 API Key" }
                 val agent = repository.createAgent(name, avatarPath, provider, baseUrl, model, personaPrompt)
-                container.secretStore.writeApiKey(agent.id, apiKey.trim())
+                container.secretStore.writeApiKey(agent.id, baseUrl, apiKey.trim())
                 container.settingsRepository.update { current ->
                     val preferences = ChatReplyPreferencesCodec.decode(current.chatReplyPreferencesJson)
                         .withPrivateLimit(agent.id, privateReplyLimit)
@@ -205,8 +222,9 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
                 require(value.baseUrl.startsWith("https://")) { "Base URL 必须使用 HTTPS" }
                 require(value.model.isNotBlank()) { "请填写模型名称" }
                 require(value.personaPrompt.isNotBlank()) { "人格提示词不能为空" }
+                container.secretStore.prepare()
                 repository.saveAgent(value.copy(name = value.name.trim(), updatedAt = LocalDateTime.now()))
-                if (apiKey.isNotBlank()) container.secretStore.writeApiKey(value.id, apiKey.trim())
+                if (apiKey.isNotBlank()) container.secretStore.writeApiKey(value.id, value.baseUrl, apiKey.trim())
             }.onSuccess {
                 _events.emit("${value.name}的设置已保存")
                 onSaved?.invoke()
@@ -321,17 +339,16 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
         text: String,
         attachmentPaths: List<String> = emptyList(),
         retryOnly: Boolean = false,
+        retryMessageId: String? = null,
         onQueued: (() -> Unit)? = null,
     ) {
         if (!retryOnly && text.isBlank() && attachmentPaths.isEmpty()) return
         conversationReplyJobs.remove(conversationId)?.cancel()
         val token = UUID.randomUUID().toString()
         conversationReplyTokens[conversationId] = token
-        replyingConversationIds.value = replyingConversationIds.value + conversationId
-        isAiReplying.value = true
         conversationReplyJobs[conversationId] = viewModelScope.launch {
             try {
-                val result = container.conversationOrchestrator.sendUserMessage(conversationId, text, attachmentPaths, onPersisted = onQueued, retryOnly = retryOnly)
+                val result = container.conversationOrchestrator.sendUserMessage(conversationId, text, attachmentPaths, onPersisted = onQueued, retryOnly = retryOnly, retryMessageId = retryMessageId)
                 if (result.skippedAgentNames.isNotEmpty()) {
                     _events.emit("未配置密钥，已跳过：${result.skippedAgentNames.joinToString("、")}")
                 }
@@ -344,8 +361,35 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
                 if (conversationReplyTokens[conversationId] == token) {
                     conversationReplyTokens.remove(conversationId)
                     conversationReplyJobs.remove(conversationId)
-                    replyingConversationIds.value = replyingConversationIds.value - conversationId
-                    isAiReplying.value = replyingConversationIds.value.isNotEmpty()
+                }
+            }
+        }
+    }
+
+    suspend fun estimatedNextProactiveAt(conversation: Conversation): LocalDateTime =
+        container.conversationOrchestrator.estimatedNextProactiveAt(conversation)
+
+    fun tryProactiveNow(conversationId: String) {
+        if (conversationId in replyingConversationIds.value || conversationReplyJobs[conversationId]?.isActive == true) return
+        val token = UUID.randomUUID().toString()
+        conversationReplyTokens[conversationId] = token
+        conversationReplyJobs[conversationId] = viewModelScope.launch {
+            try {
+                val count = container.conversationOrchestrator.tryProactiveNow(conversationId)
+                WujianWidgetProvider.requestUpdate(container.application)
+                _events.emit(container.application.getString(
+                    if (count > 0) com.jingjing.xinyu.R.string.proactive_try_success else com.jingjing.xinyu.R.string.proactive_try_empty,
+                    count,
+                ))
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                container.conversationOrchestrator.diagnostics.record(conversationId, com.jingjing.xinyu.domain.chat.ChatTraceKind.REQUEST_FAILED)
+                _events.emit(container.application.getString(com.jingjing.xinyu.R.string.proactive_try_failed))
+            } finally {
+                if (conversationReplyTokens[conversationId] == token) {
+                    conversationReplyTokens.remove(conversationId)
+                    conversationReplyJobs.remove(conversationId)
                 }
             }
         }
@@ -430,38 +474,42 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun saveSettings(updated: AppSettings) {
+    /**
+     * Saves the settings editor. JSON blobs owned by other screens (wallpapers, custom templates,
+     * per-role reply limits) are taken from the current store so a stale draft cannot overwrite them;
+     * only the primary role's private limit, which the editor exposes, is merged in.
+     */
+    fun saveSettings(updated: AppSettings, keyEdit: String?, onSaved: () -> Unit) {
+        if (savingSettings.value) return
+        savingSettings.value = true
         viewModelScope.launch {
             runCatching {
-                container.settingsRepository.replace(updated)
-                repository.ensurePrimarySocialGraph(updated)
-            }
-                .onSuccess {
-                    WujianWidgetProvider.requestUpdate(container.application)
-                    _events.emit("设置已保存")
+                container.secretStore.prepare()
+                container.settingsRepository.update { current ->
+                    val primaryLimit = ChatReplyPreferencesCodec.decode(updated.chatReplyPreferencesJson).privateLimit(PRIMARY_AGENT_ID)
+                    val replyPreferences = ChatReplyPreferencesCodec.decode(current.chatReplyPreferencesJson)
+                        .withPrivateLimit(PRIMARY_AGENT_ID, primaryLimit)
+                    updated.copy(
+                        wallpaperPreferencesJson = current.wallpaperPreferencesJson,
+                        customAgentTemplatesJson = current.customAgentTemplatesJson,
+                        chatReplyPreferencesJson = ChatReplyPreferencesCodec.encode(replyPreferences),
+                    )
                 }
-                .onFailure { _events.emit("设置保存失败：${it.message.orEmpty()}") }
-        }
-    }
-
-    fun selectProvider(provider: AiProvider) {
-        saveSettings(
-            settings.value.copy(
-                provider = provider,
-                baseUrl = provider.defaultBaseUrl,
-                model = provider.defaultModel,
-            ),
-        )
-    }
-
-    fun saveApiKey(value: String) {
-        viewModelScope.launch {
-            runCatching { container.secretStore.writeApiKey(value.trim()) }
-                .onSuccess {
-                    apiKey.value = value.trim()
-                    _events.emit(if (value.isBlank()) "API Key 已清除" else "API Key 已加密保存")
+                repository.ensurePrimarySocialGraph(container.settingsRepository.settings.first())
+                if (keyEdit != null) {
+                    try {
+                        container.secretStore.writeApiKey(PRIMARY_AGENT_ID, updated.baseUrl, keyEdit.trim())
+                    } catch (error: Exception) {
+                        throw IllegalStateException("普通设置已写入，密钥保存失败，请重试", error)
+                    }
                 }
-                .onFailure { _events.emit("API Key 保存失败：${it.message.orEmpty()}") }
+                refreshPrimaryKey()
+            }.onSuccess {
+                WujianWidgetProvider.requestUpdate(container.application)
+                onSaved()
+                _events.emit("设置已保存")
+            }.onFailure { _events.emit("保存未完成：${it.message.orEmpty()}") }
+            savingSettings.value = false
         }
     }
 
@@ -498,64 +546,13 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun sendChat(text: String, attachmentPaths: List<String> = emptyList(), onQueued: (() -> Unit)? = null) {
-        val trimmed = text.trim()
-        if (trimmed.isBlank() && attachmentPaths.isEmpty()) return
+    fun testAiConnection(settingsOverride: AppSettings, keyOverride: String?) {
         viewModelScope.launch {
-            val userMessage = ChatMessage(
-                id = UUID.randomUUID().toString(),
-                speaker = Speaker.USER,
-                text = trimmed,
-                createdAt = LocalDateTime.now(),
-                attachmentPaths = attachmentPaths,
-                status = MessageStatus.SENDING,
-            )
-            repository.saveChatMessage(userMessage)
-            onQueued?.invoke()
-            isAiReplying.value = true
-            runCatching {
-                val key = apiKey.value
-                require(key.isNotBlank()) { "请先到设置里填写 API Key" }
-                val history = repository.getChatHistory()
-                val context = repository.contextForAi(maxCharacters = com.jingjing.xinyu.domain.ai.AiContextBudget(settings.value.aiContextCharacters).references, recentDays = settings.value.aiRecentDays)
-                val completion = container.aiClient.complete(settings.value, key, history, context)
-                val executions = completion.toolCalls.take(4).map {
-                    container.aiToolExecutor.execute(it, callerAgentId = PRIMARY_AGENT_ID)
-                }
-                WujianWidgetProvider.requestUpdate(container.application)
-                val reply = buildString {
-                    if (completion.text.isNotBlank()) append(completion.text.trim())
-                    executions.forEach { result ->
-                        if (isNotEmpty()) append("\n\n")
-                        append(if (result.success) "✓ " else "未执行：")
-                        append(result.message)
-                    }
-                    if (isBlank()) append("我收到了，但模型没有返回可显示的内容。")
-                }
-                repository.markChatMessage(userMessage.id, MessageStatus.SENT)
-                repository.saveChatMessage(
-                    ChatMessage(
-                        id = UUID.randomUUID().toString(),
-                        speaker = Speaker.COMPANION,
-                        text = reply,
-                        createdAt = LocalDateTime.now(),
-                    ),
-                )
-            }.onFailure { error ->
-                repository.markChatMessage(userMessage.id, MessageStatus.FAILED)
-                _events.emit("发送失败：${error.message.orEmpty()}")
-            }
-            isAiReplying.value = false
-        }
-    }
-
-    fun testAiConnection(settingsOverride: AppSettings = settings.value, keyOverride: String = apiKey.value) {
-        viewModelScope.launch {
-            isAiReplying.value = true
-            runCatching { container.aiClient.testConnection(settingsOverride, keyOverride) }
+            isTestingConnection.value = true
+            runCatching { container.aiClient.testConnection(settingsOverride, keyOverride ?: container.secretStore.readApiKey(PRIMARY_AGENT_ID, settingsOverride.baseUrl)) }
                 .onSuccess { _events.emit(it) }
                 .onFailure { _events.emit("连接测试失败：${it.message.orEmpty()}") }
-            isAiReplying.value = false
+            isTestingConnection.value = false
         }
     }
 
@@ -587,14 +584,46 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun restoreBackup(candidate: BackupCandidate) {
+    fun discardBackupCandidate(candidate: BackupCandidate) {
+        viewModelScope.launch(Dispatchers.IO) { runCatching { container.backupManager.discard(candidate) } }
+    }
+
+    fun scanUnusedImages(onScanned: (OrphanScan) -> Unit) {
         viewModelScope.launch {
             isBackupBusy.value = true
-            runCatching { container.backupManager.restore(candidate) }
+            runCatching { container.storageMaintenance.scan() }
+                .onSuccess { scan ->
+                    if (scan.files.isEmpty()) _events.emit("没有需要清理的图片") else onScanned(scan)
+                }
+                .onFailure { _events.emit("扫描失败：${it.message.orEmpty()}") }
+            isBackupBusy.value = false
+        }
+    }
+
+    fun deleteUnusedImages(scan: OrphanScan) {
+        viewModelScope.launch {
+            isBackupBusy.value = true
+            runCatching { container.storageMaintenance.delete(scan) }
+                .onSuccess { count -> _events.emit("已清理 " + count + " 张未被引用的图片") }
+                .onFailure { _events.emit("清理失败：${it.message.orEmpty()}") }
+            isBackupBusy.value = false
+        }
+    }
+
+    fun restoreBackup(candidate: BackupCandidate, onRestored: () -> Unit) {
+        viewModelScope.launch {
+            isBackupBusy.value = true
+            runCatching { container.secretStore.prepare(); container.backupManager.restore(candidate) }
                 .onSuccess { result ->
+                    onRestored()
+                    refreshPrimaryKey()
+                    WujianWidgetProvider.refreshNow(container.application)
                     _events.emit(result.message + result.preRestoreBackupPath?.let { "；恢复前快照：$it" }.orEmpty())
                 }
-                .onFailure { _events.emit("恢复未完成：${it.message.orEmpty()}") }
+                .onFailure {
+                    container.backupManager.discard(candidate)
+                    _events.emit("恢复未完成：${it.message.orEmpty()}")
+                }
             isBackupBusy.value = false
         }
     }

@@ -15,10 +15,10 @@ import com.jingjing.xinyu.MainActivity
 import com.jingjing.xinyu.R
 import com.jingjing.xinyu.WujianApplication
 import com.jingjing.xinyu.data.settings.CompanionMode
+import com.jingjing.xinyu.domain.time.QuietHours
 import com.jingjing.xinyu.domain.time.logicalDate
 import kotlinx.coroutines.flow.first
 import java.time.LocalDateTime
-import java.time.LocalTime
 
 class CareWorker(appContext: Context, parameters: WorkerParameters) : CoroutineWorker(appContext, parameters) {
     override suspend fun doWork(): Result {
@@ -29,9 +29,7 @@ class CareWorker(appContext: Context, parameters: WorkerParameters) : CoroutineW
             return Result.success()
         }
         val now = LocalDateTime.now()
-        val quietStart = runCatching { LocalTime.parse(settings.quietStart) }.getOrDefault(LocalTime.of(1, 0))
-        val quietEnd = runCatching { LocalTime.parse(settings.quietEnd) }.getOrDefault(LocalTime.of(11, 0))
-        if (settings.quietHoursEnabled && now.toLocalTime().isWithin(quietStart, quietEnd)) return Result.success()
+        if (QuietHours.isQuiet(settings.quietHoursEnabled, now.toLocalTime(), settings.quietStart, settings.quietEnd)) return Result.success()
 
         val day = logicalDate(now).toString()
         val runtime = applicationContext.getSharedPreferences("wujian_care_runtime", Context.MODE_PRIVATE)
@@ -79,10 +77,4 @@ class CareWorker(appContext: Context, parameters: WorkerParameters) : CoroutineW
         runtime.edit().putString("day", day).putInt("count", count + 1).putString("lastAt", now.toString()).apply()
         return Result.success()
     }
-}
-
-private fun LocalTime.isWithin(start: LocalTime, end: LocalTime): Boolean = when {
-    start == end -> true
-    start < end -> this >= start && this < end
-    else -> this >= start || this < end
 }

@@ -17,6 +17,20 @@ class ConversationTurnPolicyTest {
     }
 
     @Test
+    fun `chinese text may follow a mention directly`() {
+        assertEquals(setOf("qiuye"), ConversationTurnPolicy.mentionedAgentIds("@秋叶你觉得呢", agents))
+        assertEquals(setOf("lizi"), ConversationTurnPolicy.mentionedAgentIds("＠栗子在吗", agents))
+    }
+
+    @Test
+    fun `longest name wins and latin names need a word boundary`() {
+        val named = agents + agent("lizi2", "栗子二号") + agent("ann", "Ann")
+        assertEquals(setOf("lizi2"), ConversationTurnPolicy.mentionedAgentIds("@栗子二号 你来", named))
+        assertEquals(emptySet<String>(), ConversationTurnPolicy.mentionedAgentIds("@Anna hi", named))
+        assertEquals(setOf("ann"), ConversationTurnPolicy.mentionedAgentIds("@ann 你好", named))
+    }
+
+    @Test
     fun `multiple mentions can select multiple agents`() {
         assertEquals(setOf("qiuye", "lizi"), ConversationTurnPolicy.mentionedAgentIds("@秋叶 @栗子 一起看看", agents))
     }

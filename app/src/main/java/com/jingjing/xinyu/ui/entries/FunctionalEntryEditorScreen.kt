@@ -104,11 +104,6 @@ import com.jingjing.xinyu.ui.theme.RoseMist
 import com.jingjing.xinyu.ui.theme.SageMist
 import java.time.format.DateTimeFormatter
 
-private val RichDocumentStateSaver = Saver<RichDocument, String>(
-    save = { document -> RichDocumentCodec.encode(document) },
-    restore = { value -> RichDocumentCodec.decode(value) },
-)
-
 private val EntryKindStateSaver = Saver<EntryKind, String>(
     save = { kind -> kind.name },
     restore = { value -> runCatching { EntryKind.valueOf(value) }.getOrDefault(EntryKind.JOURNAL) },
@@ -121,11 +116,27 @@ fun FunctionalEntryEditorScreen(
     viewModel: AppViewModel,
     onBack: () -> Unit,
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val draftId = rememberSaveable(entryId) { java.util.UUID.randomUUID().toString() }
+    val draftStore = remember(draftId) { EditorRecovery(context.filesDir, draftId, viewModel::report) }
+    val documentSaver = remember(draftStore) {
+        Saver<RichDocument, String>(
+            save = { draftStore.save("document", RichDocumentCodec.encode(it)) },
+            restore = { draftStore.restore("document", it)?.let { json -> RichDocumentCodec.decode(json) } },
+        )
+    }
+    val titleSaver = remember(draftStore) {
+        Saver<String, String>(save = { draftStore.save("title", it) }, restore = { draftStore.restore("title", it) })
+    }
+    fun closePage() {
+        draftStore.clear()
+        onBack()
+    }
     val entryFlow = remember(entryId) { entryId?.let(viewModel::observeEntry) }
     val existing by entryFlow?.collectAsStateWithLifecycle(initialValue = null) ?: remember { mutableStateOf(null) }
-    var title by rememberSaveable(entryId) { mutableStateOf("") }
+    var title by rememberSaveable(entryId, stateSaver = titleSaver) { mutableStateOf("") }
     var kind by rememberSaveable(entryId, stateSaver = EntryKindStateSaver) { mutableStateOf(initialKind) }
-    var document by rememberSaveable(entryId, stateSaver = RichDocumentStateSaver) { mutableStateOf(RichDocument()) }
+    var document by rememberSaveable(entryId, stateSaver = documentSaver) { mutableStateOf(RichDocument()) }
     var activeBlockId by rememberSaveable(entryId) { mutableStateOf<String?>(null) }
     var baselineTitle by rememberSaveable(entryId) { mutableStateOf("") }
     var baselineKind by rememberSaveable(entryId, stateSaver = EntryKindStateSaver) { mutableStateOf(initialKind) }
@@ -161,9 +172,9 @@ fun FunctionalEntryEditorScreen(
             title = loaded?.title.orEmpty()
             kind = loaded?.kind ?: initialKind
             loadDocument(RichDocumentCodec.decode(loaded?.documentJson.orEmpty(), loaded?.plainText.orEmpty()))
-            baselineTitle = title
+            baselineTitle = draftStore.fingerprint(title)
             baselineKind = kind
-            baselineDocument = RichDocumentCodec.encode(document)
+            baselineDocument = draftStore.fingerprint(RichDocumentCodec.encode(document))
             expectedRevision = loaded?.revision
             initialized = true
         }
@@ -229,15 +240,15 @@ fun FunctionalEntryEditorScreen(
 
     fun leaveEditor() {
         confirmLeave = false
-        if (entryId == null) onBack()
+        if (entryId == null) closePage()
         else {
             val loaded = existing
             title = loaded?.title.orEmpty()
             kind = loaded?.kind ?: initialKind
             loadDocument(RichDocumentCodec.decode(loaded?.documentJson.orEmpty(), loaded?.plainText.orEmpty()))
-            baselineTitle = title
+            baselineTitle = draftStore.fingerprint(title)
             baselineKind = kind
-            baselineDocument = RichDocumentCodec.encode(document)
+            baselineDocument = draftStore.fingerprint(RichDocumentCodec.encode(document))
             expectedRevision = loaded?.revision
             editing = false
         }
@@ -245,9 +256,9 @@ fun FunctionalEntryEditorScreen(
 
     fun requestLeave() {
         if (saving) return
-        if (!editing) onBack()
-        else if (title != baselineTitle || kind != baselineKind ||
-            RichDocumentCodec.encode(synchronizedDocument()) != baselineDocument) confirmLeave = true
+        if (!editing) closePage()
+        else if (draftStore.fingerprint(title) != baselineTitle || kind != baselineKind ||
+            draftStore.fingerprint(RichDocumentCodec.encode(synchronizedDocument())) != baselineDocument) confirmLeave = true
         else leaveEditor()
     }
 
@@ -265,14 +276,14 @@ fun FunctionalEntryEditorScreen(
             title = saved.title
             document = savedDocument
             expectedRevision = saved.revision
-            baselineTitle = title
+            baselineTitle = draftStore.fingerprint(title)
             baselineKind = kind
-            baselineDocument = RichDocumentCodec.encode(document)
-            if (entryId == null) onBack() else editing = false
+            baselineDocument = draftStore.fingerprint(RichDocumentCodec.encode(document))
+            if (entryId == null) closePage() else editing = false
         }
     }
 
-    BackHandler(enabled = editing) { requestLeave() }
+    BackHandler { requestLeave() }
     if (confirmLeave) {
         AlertDialog(
             onDismissRequest = { if (!saving) confirmLeave = false },

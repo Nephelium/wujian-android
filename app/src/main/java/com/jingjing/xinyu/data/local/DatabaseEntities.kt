@@ -22,7 +22,11 @@ data class EntryEntity(
     val revision: Int,
     val isAiDraft: Boolean,
     val attachmentPathsJson: String,
+    @ColumnInfo(defaultValue = "'USER'") val origin: String = "USER",
 )
+
+@Entity(tableName = "journal_periods", primaryKeys = ["endDate", "weekly"])
+data class JournalPeriodEntity(val endDate: String, val weekly: Boolean)
 
 @Entity(tableName = "daily_states")
 data class DailyStateEntity(

@@ -26,17 +26,22 @@ import com.jingjing.xinyu.domain.model.ChatMessage
 import com.jingjing.xinyu.domain.model.DailyState
 import com.jingjing.xinyu.domain.model.Entry
 import com.jingjing.xinyu.domain.model.EntryKind
-import com.jingjing.xinyu.domain.model.MessageStatus
 import com.jingjing.xinyu.domain.model.RichDocument
 import com.jingjing.xinyu.domain.model.RichDocumentCodec
 import com.jingjing.xinyu.domain.model.localImagePaths
 import com.jingjing.xinyu.domain.model.Speaker
+import com.jingjing.xinyu.domain.time.journalWindow
 import com.jingjing.xinyu.domain.time.logicalDate
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.util.UUID
+
+data class ConversationWindow(val messages: List<ConversationMessage> = emptyList(), val hasEarlier: Boolean = false)
+
+const val WEEKLY_JOURNAL_TAG = "AI 周记"
 
 class WujianRepository(val database: WujianDatabase) {
     suspend fun <T> inTransaction(block: suspend () -> T): T = database.withTransaction { block() }
@@ -55,8 +60,6 @@ class WujianRepository(val database: WujianDatabase) {
     val entries: Flow<List<Entry>> = entryDao.observeAll().map { values -> values.map { it.toDomain() } }
     val dailyStates: Flow<List<DailyState>> = stateDao.observeAll().map { values -> values.map { it.toDomain() } }
     val calendarItems: Flow<List<CalendarItem>> = calendarDao.observeAll().map { values -> values.map { it.toDomain() } }
-    val chatMessages: Flow<List<ChatMessage>> = chatDao.observeByConversation(PRIMARY_CONVERSATION_ID)
-        .map { values -> values.map { it.toDomain() } }
     val aiActions: Flow<List<AiActionRecord>> = actionDao.observeAll().map { values -> values.map { it.toDomain() } }
     val agents: Flow<List<AgentProfile>> = agentDao.observeAll().map { values -> values.map { it.toDomain() } }
     val conversations: Flow<List<Conversation>> = conversationDao.observeAll().map { values -> values.map { it.toDomain() } }
@@ -77,12 +80,32 @@ class WujianRepository(val database: WujianDatabase) {
         .filter { !it.isCompleted && !it.startsAt.isBefore(now) }
         .minByOrNull { it.startsAt }
 
-    suspend fun getAiJournalDraft(date: LocalDate): Entry? = entryDao.getAiJournalDraft(date.toString())?.toDomain()
+    /** Daily AI journal draft for [date]; weekly drafts filed on the same Sunday are not counted. */
+    suspend fun getAiJournalDraft(date: LocalDate): Entry? = entryDao.getAiJournalDrafts(date.toString())
+        .map { it.toDomain() }
+        .firstOrNull { WEEKLY_JOURNAL_TAG !in it.tags }
+
+    /** Weekly AI journal draft filed on the week's last logical day. */
+    suspend fun getWeeklyJournalDraft(weekEnd: LocalDate): Entry? = entryDao.getAiJournalDrafts(weekEnd.toString())
+        .map { it.toDomain() }
+        .firstOrNull { WEEKLY_JOURNAL_TAG in it.tags }
+
+    /**
+     * Counts what the user personally added in the logical-day range: non-draft records, self-reported
+     * daily states and messages sent in chats. Zero means a journal would only rehash old material.
+     */
+    suspend fun journalMaterialCount(from: LocalDate, to: LocalDate): Int {
+        val start = journalWindow(from).startInclusive.toString()
+        val end = journalWindow(to).endExclusive.toString()
+        return entryDao.countUserEntries(from.toString(), to.toString()) +
+            stateDao.countUserStates(from.toString(), to.toString()) +
+            chatDao.countUserMessagesBetween(start, end, PRIMARY_AGENT_ID)
+    }
     suspend fun getDailyState(date: LocalDate): DailyState? = stateDao.getByDate(date.toString())?.toDomain()
 
     suspend fun seedShowcaseIfMissing() {
         if (entryDao.getById(DemoContent.showcaseEntry.id) != null) return
-        entryDao.upsert(DemoContent.showcaseEntry.toEntity())
+        entryDao.upsert(DemoContent.showcaseEntry.toEntity().copy(origin = "DEMO"))
     }
 
     suspend fun ensurePrimarySocialGraph(settings: AppSettings) {
@@ -139,13 +162,13 @@ class WujianRepository(val database: WujianDatabase) {
         }
     }
 
-    suspend fun seedIfEmpty() {
+    suspend fun seedIfEmpty(userName: String = "井井") {
         if (entryDao.count() > 0) return
         database.withTransaction {
             DemoContent.entries.forEach { entry ->
                 val document = RichDocument.fromPlainText(entry.plainText)
                 entryDao.upsert(
-                    entry.copy(documentJson = RichDocumentCodec.encode(document)).toEntity(),
+                    entry.copy(documentJson = RichDocumentCodec.encode(document)).toEntity().copy(origin = "DEMO"),
                 )
             }
             stateDao.upsert(DemoContent.todayState.toEntity())
@@ -155,7 +178,7 @@ class WujianRepository(val database: WujianDatabase) {
                 ChatMessage(
                     id = "welcome-companion",
                     speaker = Speaker.COMPANION,
-                    text = "晚上好，井井。你可以把今天的感受告诉我，也可以让我帮你整理记录。",
+                    text = "你好，${userName.ifBlank { "你" }}。你可以把今天的感受告诉我，也可以让我帮你整理记录。",
                     createdAt = now.minusMinutes(2),
                 ).toEntity(),
             )
@@ -186,15 +209,19 @@ class WujianRepository(val database: WujianDatabase) {
         document: RichDocument,
         isAiDraft: Boolean = false,
         expectedRevision: Int? = null,
+        editedByUser: Boolean = true,
     ): Entry = database.withTransaction {
         val now = LocalDateTime.now()
-        val old = id?.let { entryDao.getById(it)?.toDomain() }
+        val oldEntity = id?.let { entryDao.getById(it) }
+        val old = oldEntity?.toDomain()
         require(id == null || old != null) { "记录已被删除，请另存为新记录" }
         require(expectedRevision == null || old?.revision == expectedRevision) {
             "记录已被修改，请保留当前草稿并重新读取后再保存"
         }
         val attachments = document.localImagePaths()
+        val origin = if (editedByUser && !isAiDraft) "USER" else oldEntity?.origin ?: "AI"
         val entry = Entry(
+            origin = origin,
             id = old?.id ?: UUID.randomUUID().toString(),
             kind = kind,
             title = title.trim().ifBlank { "未命名记录" },
@@ -228,7 +255,12 @@ class WujianRepository(val database: WujianDatabase) {
         entry
     }
 
-    suspend fun saveJournalDraftForDate(date: LocalDate, title: String, text: String): Entry {
+    suspend fun saveJournalDraftForDate(
+        date: LocalDate,
+        title: String,
+        text: String,
+        tags: List<String> = listOf("AI 草稿"),
+    ): Entry {
         val now = LocalDateTime.now()
         val document = RichDocument.fromPlainText(text)
         val entry = Entry(
@@ -239,10 +271,15 @@ class WujianRepository(val database: WujianDatabase) {
             documentJson = RichDocumentCodec.encode(document),
             logicalDate = date,
             updatedAt = now,
-            tags = listOf("AI 草稿"),
+            tags = tags,
+            origin = "AI",
             isAiDraft = true,
         )
-        entryDao.upsert(entry.toEntity())
+        database.withTransaction {
+            val period = com.jingjing.xinyu.data.local.JournalPeriodEntity(date.toString(), WEEKLY_JOURNAL_TAG in tags)
+            check(entryDao.markGenerated(period) != -1L) { "这个周期已经整理过" }
+            entryDao.upsert(entry.toEntity().copy(origin = "AI"))
+        }
         return entry
     }
 
@@ -296,23 +333,10 @@ class WujianRepository(val database: WujianDatabase) {
 
     suspend fun deleteCalendarItem(id: String) = calendarDao.deleteById(id)
 
-    suspend fun saveChatMessage(value: ChatMessage) {
-        chatDao.upsert(value.toEntity())
-        val now = LocalDateTime.now().toString()
-        value.attachmentPaths.forEachIndexed { index, path ->
-            attachmentDao.upsert(
-                AttachmentEntity(
-                    id = UUID.randomUUID().toString(),
-                    ownerType = "CHAT",
-                    ownerId = value.id,
-                    localPath = path,
-                    mimeType = "image/*",
-                    displayName = path.substringAfterLast('/').substringAfterLast('\\'),
-                    createdAt = now,
-                    sortOrder = index,
-                ),
-            )
-        }
+    fun conversationWindow(id: String, size: Int): Flow<ConversationWindow> = kotlinx.coroutines.flow.flow {
+        val start = chatDao.windowStart(id, size.coerceAtLeast(1) - 1).orEmpty()
+        val hasEarlier = start.isNotEmpty() && chatDao.hasEarlier(id, start)
+        emitAll(chatDao.observeSince(id, start).map { rows -> ConversationWindow(rows.map { it.toConversationDomain() }, hasEarlier) })
     }
 
     fun observeConversationMessages(conversationId: String): Flow<List<ConversationMessage>> =
@@ -529,34 +553,12 @@ class WujianRepository(val database: WujianDatabase) {
     suspend fun scheduleNextProactive(conversationId: String, nextAt: LocalDateTime) =
         conversationDao.updateNextProactiveAt(conversationId, nextAt.toString())
 
-    suspend fun getRunningSession(conversationId: String): AutonomousSession? =
-        sessionDao.getRunningForConversation(conversationId)?.toDomain()
-
     suspend fun saveAutonomousSession(value: AutonomousSession) = sessionDao.upsert(value.toEntity())
 
-    suspend fun qiuyeCrossConversationContext(
-        maxCharacters: Int = 18_000,
-        excludeConversationId: String? = null,
-    ): String {
-        val conversationIds = memberDao.getForAgent(PRIMARY_AGENT_ID).map { it.conversationId }.toSet()
-        val conversations = conversationDao.getAll().associateBy { it.id }
-        val agents = agentDao.getAll().associateBy { it.id }
-        val content = buildString {
-            conversationIds.forEach { conversationId ->
-                if (conversationId == excludeConversationId) return@forEach
-                val conversation = conversations[conversationId] ?: return@forEach
-                appendLine("[${conversation.title}]")
-                chatDao.getRecent(conversationId, 12).asReversed().forEach { message ->
-                    val speaker = when (message.senderKind) {
-                        SenderKind.USER.name -> "井井"
-                        SenderKind.AGENT.name -> message.agentId?.let { agents[it]?.name } ?: "角色"
-                        else -> "系统"
-                    }
-                    appendLine("$speaker：${message.text}")
-                }
-            }
-        }
-        return if (content.length <= maxCharacters) content else content.takeLast(maxCharacters)
+    /** Closes sessions left RUNNING by a killed process and prunes old bookkeeping rows. */
+    suspend fun pruneAutonomousSessions(now: LocalDateTime) {
+        sessionDao.finishStale(startedBefore = now.minusHours(6).toString(), endedAt = now.toString())
+        sessionDao.deleteFinishedBefore(startedBefore = now.minusDays(30).toString())
     }
 
     suspend fun recallAgentConversationContext(
@@ -573,8 +575,7 @@ class WujianRepository(val database: WujianDatabase) {
             .map { it.conversationId }
             .toSet()
         if (allowedConversationIds.isEmpty()) return ""
-        val allMessages = chatDao.getAll()
-            .filter { it.conversationId in allowedConversationIds }
+        val allMessages = chatDao.getForConversations(allowedConversationIds.toList())
             .map { it.toConversationDomain() }
         val recentIds = chatDao.getRecent(currentConversationId, 180).map { it.id }.toSet()
         val windows = ConversationMemoryRecall.selectWindows(
@@ -608,63 +609,70 @@ class WujianRepository(val database: WujianDatabase) {
         }
     }
 
-    suspend fun journalConversationContextForDate(date: LocalDate, maxCharacters: Int = 30_000): String {
+    /**
+     * Chats with real user participation inside the logical-day range, for journal drafting.
+     * Only the primary agent's conversations are read, matching its permission boundary.
+     */
+    suspend fun journalConversationContext(
+        from: LocalDate,
+        to: LocalDate,
+        userName: String,
+        maxCharacters: Int = 30_000,
+    ): String {
+        val start = journalWindow(from).startInclusive.toString()
+        val end = journalWindow(to).endExclusive.toString()
         val conversationIds = memberDao.getForAgent(PRIMARY_AGENT_ID).map { it.conversationId }.toSet()
         val conversations = conversationDao.getAll().associateBy { it.id }
         val agents = agentDao.getAll().associateBy { it.id }
         val content = buildString {
             conversationIds.forEach { conversationId ->
-                val eligible = chatDao.getByConversation(conversationId).filter { entity ->
-                    runCatching { logicalDate(LocalDateTime.parse(entity.createdAt)) == date }.getOrDefault(false) &&
-                        when (entity.senderKind) {
-                            SenderKind.USER.name -> true
-                            SenderKind.AGENT.name -> entity.userParticipated
-                            else -> false
-                        }
+                val eligible = chatDao.getBetween(conversationId, start, end).filter { entity ->
+                    when (entity.senderKind) {
+                        SenderKind.USER.name -> true
+                        SenderKind.AGENT.name -> entity.userParticipated
+                        else -> false
+                    }
                 }
                 if (eligible.isEmpty()) return@forEach
                 appendLine("[${conversations[conversationId]?.title ?: "会话"}]")
                 eligible.forEach { message ->
-                    val speaker = if (message.senderKind == SenderKind.USER.name) "井井"
+                    val speaker = if (message.senderKind == SenderKind.USER.name) userName
                     else message.agentId?.let { agents[it]?.name } ?: "角色"
-                    appendLine("$speaker：${message.text}")
+                    val time = message.createdAt.take(16).replace('T', ' ')
+                    appendLine("$time $speaker：${message.text}")
                 }
             }
         }
         return if (content.length <= maxCharacters) content else content.takeLast(maxCharacters)
     }
 
-    suspend fun markChatMessage(id: String, status: MessageStatus, replacementText: String? = null) {
-        val current = chatDao.getAll().firstOrNull { it.id == id } ?: return
-        chatDao.upsert(current.copy(status = status.name, text = replacementText ?: current.text))
-    }
-
-    suspend fun getChatHistory(): List<ChatMessage> = chatDao.getByConversation(PRIMARY_CONVERSATION_ID).map { it.toDomain() }
-
     suspend fun saveActionLog(value: AiActionLogEntity) = actionDao.upsert(value)
 
     suspend fun getActionLog(id: String): AiActionLogEntity? = actionDao.getById(id)
 
     suspend fun contextForAi(maxCharacters: Int = 12_000, referenceDate: LocalDate = logicalDate(LocalDateTime.now()), recentDays: Int = 14): String {
-        val allEntries = entryDao.getAll().map { it.toDomain() }
         val from = referenceDate.minusDays(recentDays.coerceIn(3, 60).toLong() - 1)
-        val entries = allEntries.filter { !it.logicalDate.isBefore(from) && !it.logicalDate.isAfter(referenceDate) }
-            .sortedByDescending { it.logicalDate }
+        val entries = entryDao.contextEntries(from.toString(), referenceDate.toString()).map { it.toDomain() }
         val journals = entries.filter { it.kind == EntryKind.JOURNAL && !it.isAiDraft }
         val notes = entries.filter { it.kind == EntryKind.NOTE }
         val ideas = entries.filter { it.kind == EntryKind.IDEA }
-        val otherEntries = entries.filterNot { it in journals || it.kind == EntryKind.NOTE || it.kind == EntryKind.IDEA }
-        val states = stateDao.getAll().filter { it.date >= from.toString() && it.date <= referenceDate.toString() }
-        val events = calendarDao.getAll().filter { it.startsAt.take(10) >= from.toString() && it.startsAt.take(10) <= referenceDate.plusDays(7).toString() }
+        val otherEntries = entries.filter { it.kind == EntryKind.WISH || (it.kind == EntryKind.JOURNAL && it.isAiDraft) }
+        val states = stateDao.between(from.toString(), referenceDate.toString())
+        val events = calendarDao.between(from.atStartOfDay().toString(), referenceDate.plusDays(8).atStartOfDay().toString())
         val now = referenceDate.atTime(12, 0)
-        val inventory = "[本地记录读取范围] 全库已保存日记（非 AI 草稿）=${allEntries.count { it.kind == EntryKind.JOURNAL && !it.isAiDraft }}；全部记录=${allEntries.size}。下方为 $from 至 $referenceDate 的有限节选，日程另含未来七天计划；计划不表示实际发生。用 search_local_entries/read_local_entry/search_calendar 可查全库，不可据节选声称无权限。\n"
-        fun record(entry: Entry) = "id=${entry.id} rev=${entry.revision} date=${entry.logicalDate} kind=${entry.kind} is_ai_draft=${entry.isAiDraft} title=${entry.title.take(300)}\n${RichDocumentCodec.decode(entry.documentJson, entry.plainText).plainText()}"
+        val inventory = "[本地记录读取范围] 全库已保存日记（非 AI 草稿）=${entryDao.journalCount()}；全部记录=${entryDao.count()}。下方为 $from 至 $referenceDate 的有限节选，日程另含未来七天计划；计划不表示实际发生。用 search_local_entries/read_local_entry/search_calendar 可查全库，不可据节选声称无权限。\n"
+        fun record(entry: Entry) = "id=${entry.id} rev=${entry.revision} date=${entry.logicalDate} kind=${entry.kind} origin=${entry.origin} is_ai_draft=${entry.isAiDraft} title=${entry.title.take(300)}\n${RichDocumentCodec.decode(entry.documentJson, entry.plainText).plainText()}"
+        // The section budget usually fits only the first few records. Defer rich-text decoding until requested.
+        fun records(values: List<Entry>) = object : AbstractList<String>() {
+            override val size get() = values.size
+            override fun get(index: Int) = record(values[index])
+        }
         if (maxCharacters < inventory.length + 64) return inventory.take(maxCharacters.coerceAtLeast(0))
         return inventory + com.jingjing.xinyu.domain.ai.LocalContextBudget.compose(
-            entries = otherEntries.map(::record),
-            journals = journals.map(::record),
-            notes = notes.map(::record),
-            ideas = ideas.map(::record),
+            entries = records(otherEntries),
+            journals = records(journals),
+            notes = records(notes),
+            ideas = records(ideas),
             states = states.map { "date=${it.date} mood=${it.mood} energy=${it.energy} stress=${it.stress} social=${it.social} note=${it.note}" },
             events = events.sortedWith(compareBy<com.jingjing.xinyu.data.local.CalendarItemEntity> {
                 it.isCompleted || it.startsAt < now.toString()

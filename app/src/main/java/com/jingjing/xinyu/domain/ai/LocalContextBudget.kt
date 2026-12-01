@@ -17,7 +17,12 @@ object LocalContextBudget {
                 var remaining = budget - header.length - omission.length
                 val included = StringBuilder()
                 var omitted = false
-                records.forEach { record ->
+                for (recordIndex in records.indices) {
+                    if (remaining <= 0) {
+                        omitted = true
+                        break
+                    }
+                    val record = records[recordIndex]
                     if (record.length + 1 <= remaining) {
                         included.appendLine(record)
                         remaining -= record.length + 1

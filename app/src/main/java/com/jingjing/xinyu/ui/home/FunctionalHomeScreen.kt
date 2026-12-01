@@ -37,6 +37,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,14 +86,16 @@ fun FunctionalHomeScreen(
     val states by viewModel.dailyStates.collectAsStateWithLifecycle()
     val events by viewModel.calendarItems.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val unreadMessages by viewModel.unreadChatCount.collectAsStateWithLifecycle()
-    val unreadMentions by viewModel.unreadMentionCount.collectAsStateWithLifecycle()
+    val summaries by viewModel.conversationSummaries.collectAsStateWithLifecycle()
+    val primarySummary = summaries[com.jingjing.xinyu.domain.chat.PRIMARY_CONVERSATION_ID]
+    val unreadMessages = primarySummary?.unread ?: 0
+    val unreadMentions = primarySummary?.mentions ?: 0
     val today = logicalDate(LocalDateTime.now())
     val todayState = states.firstOrNull { it.date == today }
     var quickNote by rememberSaveable { mutableStateOf("") }
     var showStateEditor by rememberSaveable { mutableStateOf(false) }
     var showEventEditor by rememberSaveable { mutableStateOf(false) }
-    var editingEvent by remember { mutableStateOf<CalendarItem?>(null) }
+    var editingEvent by rememberSaveable(stateSaver = CalendarItemDialogSaver) { mutableStateOf<CalendarItem?>(null) }
     val futureEvents = events.filter { !it.startsAt.toLocalDate().isBefore(today) }.sortedBy(CalendarItem::startsAt)
     val upcomingEvents = if (futureEvents.size <= 3) futureEvents else futureEvents.filterNot(CalendarItem::isCompleted).take(3)
     val heroArtwork = rememberTimeAwareArtwork("home-functional-hero")
@@ -316,14 +319,23 @@ private fun DailyStateEditorDialog(
     )
 }
 
+internal val CalendarItemDialogSaver = listSaver<CalendarItem?, Any>(
+    save = { item ->
+        if (item == null) emptyList()
+        else listOf(item.id, item.title, item.startsAt.toString(), item.accent, item.durationMinutes, item.isCompleted)
+    },
+    restore = { CalendarItem(it[0] as String, it[1] as String, LocalDateTime.parse(it[2] as String), it[3] as Long, it[4] as Int, it[5] as Boolean) },
+)
+
 @Composable
 fun CalendarItemEditorDialog(
     initial: CalendarItem?,
     onDismiss: () -> Unit,
     onSave: (CalendarItem) -> Unit,
     onDelete: (() -> Unit)? = null,
+    defaultDate: LocalDate = LocalDate.now().plusDays(1),
 ) {
-    val defaultTime = LocalDateTime.now().plusDays(1).withHour(15).withMinute(0).withSecond(0).withNano(0)
+    val defaultTime = defaultDate.atTime(15, 0)
     var title by rememberSaveable(initial?.id) { mutableStateOf(initial?.title.orEmpty()) }
     var dateText by rememberSaveable(initial?.id) { mutableStateOf((initial?.startsAt ?: defaultTime).toLocalDate().toString()) }
     var timeText by rememberSaveable(initial?.id) { mutableStateOf((initial?.startsAt ?: defaultTime).toLocalTime().format(DateTimeFormatter.ofPattern("HH:mm"))) }

@@ -21,6 +21,9 @@ import com.jingjing.xinyu.data.settings.ThemePreference
 import com.jingjing.xinyu.data.settings.WallpaperPreferencesCodec
 import com.jingjing.xinyu.data.settings.effectiveWallpaperKey
 import com.jingjing.xinyu.domain.model.CalendarItem
+import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -42,14 +45,6 @@ class WujianWidgetProvider : AppWidgetProvider() {
             toggleEventAsync(context, intent, goAsync())
             return
         }
-        if (intent.action == ACTION_NEXT_EVENT) {
-            val widgetId = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID)
-            if (widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
-                val preferences = context.getSharedPreferences(WIDGET_PREFS, Context.MODE_PRIVATE)
-                preferences.edit().putInt("event-index-$widgetId", preferences.getInt("event-index-$widgetId", 0) + 1).apply()
-                updateAsync(context, AppWidgetManager.getInstance(context), intArrayOf(widgetId), false, goAsync())
-            }
-        }
     }
 
     override fun onAppWidgetOptionsChanged(
@@ -61,37 +56,17 @@ class WujianWidgetProvider : AppWidgetProvider() {
         updateAsync(context, appWidgetManager, intArrayOf(appWidgetId), compactProvider = false, goAsync())
     }
 
-    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
-        val editor = context.getSharedPreferences(WIDGET_PREFS, Context.MODE_PRIVATE).edit()
-        appWidgetIds.forEach { editor.remove("event-index-$it") }
-        editor.apply()
-    }
-
     companion object {
         const val EXTRA_LAUNCH_TARGET = "wujian_launch_target"
         const val TARGET_HOME = "home"
         const val TARGET_CALENDAR = "calendar"
         const val TARGET_COMPANION = "companion"
-        const val ACTION_NEXT_EVENT = "com.jingjing.xinyu.widget.NEXT_EVENT"
         const val ACTION_TOGGLE_EVENT = "com.jingjing.xinyu.widget.TOGGLE_EVENT"
         const val EXTRA_EVENT_ID = "wujian_event_id"
-        const val WIDGET_PREFS = "wujian-widget-state"
-
+        /** Re-renders every placed widget once; safe to call from any thread. */
         fun requestUpdate(context: Context) {
-            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                runCatching { refreshNow(context.applicationContext) }
-            }
-            val manager = AppWidgetManager.getInstance(context)
-            val component = ComponentName(context, WujianWidgetProvider::class.java)
-            val widgetIds = manager.getAppWidgetIds(component)
-            if (widgetIds.isNotEmpty()) {
-                context.sendBroadcast(Intent(context, WujianWidgetProvider::class.java).setAction(AppWidgetManager.ACTION_APPWIDGET_UPDATE).putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, widgetIds))
-            }
-            val compactComponent = ComponentName(context, WujianCompactWidgetProvider::class.java)
-            val compactIds = manager.getAppWidgetIds(compactComponent)
-            if (compactIds.isNotEmpty()) {
-                context.sendBroadcast(Intent(context, WujianCompactWidgetProvider::class.java).setAction(AppWidgetManager.ACTION_APPWIDGET_UPDATE).putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, compactIds))
-            }
+            val appContext = context.applicationContext
+            widgetScope.launch { runCatching { refreshNow(appContext) } }
         }
 
         suspend fun refreshNow(context: Context) = withContext(Dispatchers.IO) {
@@ -123,14 +98,6 @@ class WujianCompactWidgetProvider : AppWidgetProvider() {
             toggleEventAsync(context, intent, goAsync())
             return
         }
-        if (intent.action == WujianWidgetProvider.ACTION_NEXT_EVENT) {
-            val widgetId = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID)
-            if (widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
-                val preferences = context.getSharedPreferences(WujianWidgetProvider.WIDGET_PREFS, Context.MODE_PRIVATE)
-                preferences.edit().putInt("event-index-$widgetId", preferences.getInt("event-index-$widgetId", 0) + 1).apply()
-                updateAsync(context, AppWidgetManager.getInstance(context), intArrayOf(widgetId), true, goAsync())
-            }
-        }
     }
 
     override fun onAppWidgetOptionsChanged(
@@ -150,14 +117,28 @@ private fun updateAsync(
     compactProvider: Boolean,
     pendingResult: android.content.BroadcastReceiver.PendingResult,
 ) {
-    CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+    widgetScope.launch {
         try {
             updateWidgets(context, manager, ids, compactProvider)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.w(WIDGET_LOG_TAG, "Widget update failed", error)
         } finally {
             pendingResult.finish()
         }
     }
 }
+
+/**
+ * Broadcast work must never crash the process: an uncaught exception in a launched coroutine would
+ * reach the thread's default handler. Failures are logged and the widget keeps its previous state.
+ */
+private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, error ->
+    Log.w(WIDGET_LOG_TAG, "Widget task failed", error)
+})
+
+private const val WIDGET_LOG_TAG = "WujianWidget"
 
 private suspend fun updateWidgets(
     context: Context,
@@ -312,14 +293,6 @@ private fun composerIntent(context: Context, mode: String, widgetId: Int, reques
     return PendingIntent.getActivity(context, requestCode, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 }
 
-private fun nextEventIntent(context: Context, widgetId: Int, compact: Boolean, requestCode: Int): PendingIntent {
-    val provider = if (compact) WujianCompactWidgetProvider::class.java else WujianWidgetProvider::class.java
-    val intent = Intent(context, provider)
-        .setAction(WujianWidgetProvider.ACTION_NEXT_EVENT)
-        .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId)
-    return PendingIntent.getBroadcast(context, requestCode, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-}
-
 private fun toggleEventIntent(context: Context, event: CalendarItem, compact: Boolean, requestCode: Int): PendingIntent {
     val provider = if (compact) WujianCompactWidgetProvider::class.java else WujianWidgetProvider::class.java
     val intent = Intent(context, provider)
@@ -333,7 +306,7 @@ private fun toggleEventAsync(
     intent: Intent,
     pendingResult: android.content.BroadcastReceiver.PendingResult,
 ) {
-    CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+    widgetScope.launch {
         try {
             val container = (context.applicationContext as WujianApplication).container
             val id = intent.getStringExtra(WujianWidgetProvider.EXTRA_EVENT_ID).orEmpty()
@@ -341,6 +314,10 @@ private fun toggleEventAsync(
                 container.repository.saveCalendarItem(item.copy(isCompleted = !item.isCompleted))
             }
             WujianWidgetProvider.refreshNow(context.applicationContext)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.w(WIDGET_LOG_TAG, "Widget toggle failed", error)
         } finally {
             pendingResult.finish()
         }

@@ -22,6 +22,7 @@ data class Entry(
     val isAiDraft: Boolean = false,
     val documentJson: String = "",
     val attachmentPaths: List<String> = emptyList(),
+    val origin: String = "USER",
 )
 
 data class DailyState(
@@ -48,6 +49,7 @@ data class DailyState(
 }
 
 enum class StateSource {
+    DEMO,
     SELF,
     AI_INFERRED,
     MIXED,

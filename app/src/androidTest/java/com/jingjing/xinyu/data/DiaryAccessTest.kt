@@ -102,7 +102,7 @@ class DiaryAccessTest {
     }
 
     @Test fun liveDailyJournalUsesSavedDiaryNotesIdeasAndSchedule() = runBlocking {
-        if (InstrumentationRegistry.getArguments().getString("liveDiary") != "true") return@runBlocking
+        org.junit.Assume.assumeTrue("需要显式提供在线测试参数", InstrumentationRegistry.getArguments().getString("liveDiary") == "true")
         val keyFile = File(context.filesDir, "qa-runtime-deepseek.txt")
         try {
             dailyFixtures()
@@ -127,7 +127,7 @@ class DiaryAccessTest {
             }, complete = ::chat)
             assertTrue(calls.isNotEmpty())
             assertTrue(reply.text, reply.text.contains("二十三") || reply.text.contains("23"))
-            File(context.filesDir, "qa-diary-live.json").writeText(JSONObject().put("model", DEEPSEEK_V41_MODEL).put("referenceBudget", 12000)
+            File(context.filesDir, "qa-diary-live.json").writeText(JSONObject().put("model", DEEPSEEK_DEFAULT_MODEL).put("referenceBudget", 12000)
                 .put("text", answer).put("promptTokens", completion.usage.promptTokens).put("cachedTokens", completion.usage.cachedTokens)
                 .put("oldDiaryReply", reply.text).put("readTools", org.json.JSONArray(calls)).toString(2))
         } finally { keyFile.delete() }

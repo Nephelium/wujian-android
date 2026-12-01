@@ -1,18 +1,24 @@
 package com.jingjing.xinyu.ui.entries
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -20,8 +26,12 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -38,9 +48,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.jingjing.xinyu.R
 import com.jingjing.xinyu.domain.model.Entry
 import com.jingjing.xinyu.domain.model.EntryKind
 import com.jingjing.xinyu.domain.model.availableEntryMonths
@@ -67,8 +80,12 @@ fun FunctionalEntriesScreen(
     var showCreateDialog by rememberSaveable { mutableStateOf(false) }
     var compactView by rememberSaveable { mutableStateOf(false) }
     var deleteCandidate by remember { mutableStateOf<Entry?>(null) }
-    val availableMonths = availableEntryMonths(entries)
-    val filtered = filterEntries(entries, query, kind, monthKey?.let(YearMonth::parse))
+    var showMonths by remember { mutableStateOf(false) }
+    val availableMonths = remember(entries) { availableEntryMonths(entries) }
+    val monthFormat = remember { DateTimeFormatter.ofPattern("yyyy年M月") }
+    val filtered = remember(entries, query, kind, monthKey) { filterEntries(entries, query, kind, monthKey?.let(YearMonth::parse)) }
+    val hasFilters = query.isNotBlank() || kind != null || monthKey != null
+    val clearFilters = { query = ""; kind = null; monthKey = null }
 
     deleteCandidate?.let { candidate ->
         AlertDialog(
@@ -110,24 +127,30 @@ fun FunctionalEntriesScreen(
                 shape = RoundedCornerShape(14.dp),
             )
             Spacer(Modifier.height(10.dp))
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 FilterPill("全部", kind == null) { kind = null }
                 FilterPill("日记", kind == EntryKind.JOURNAL) { kind = EntryKind.JOURNAL }
                 FilterPill("备忘", kind == EntryKind.NOTE) { kind = EntryKind.NOTE }
                 FilterPill("灵感", kind == EntryKind.IDEA) { kind = EntryKind.IDEA }
             }
-            Spacer(Modifier.height(9.dp))
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                FilterPill("全部年月", monthKey == null) { monthKey = null }
-                availableMonths.forEach { month ->
-                    FilterPill(month.format(DateTimeFormatter.ofPattern("yyyy年M月")), monthKey == month.toString()) { monthKey = month.toString() }
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                Box {
+                    TextButton(onClick = { showMonths = true }) {
+                        Text(monthKey?.let { YearMonth.parse(it).format(monthFormat) } ?: stringResource(R.string.entries_all_months))
+                        Icon(Icons.Filled.ArrowDropDown, contentDescription = null)
+                    }
+                    DropdownMenu(expanded = showMonths, onDismissRequest = { showMonths = false }) {
+                        DropdownMenuItem(text = { Text(stringResource(R.string.entries_all_months)) }, onClick = { monthKey = null; showMonths = false })
+                        availableMonths.forEach { month ->
+                            DropdownMenuItem(text = { Text(month.format(monthFormat)) }, onClick = { monthKey = month.toString(); showMonths = false })
+                        }
+                    }
                 }
-            }
-            Spacer(Modifier.height(9.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                FilterPill("卡片", !compactView) { compactView = false }
-                Spacer(Modifier.size(7.dp))
-                FilterPill("小画廊", compactView) { compactView = true }
+                Spacer(Modifier.size(14.dp))
+                Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    FilterPill("卡片", !compactView) { compactView = false }
+                    FilterPill("小画廊", compactView) { compactView = true }
+                }
             }
         }
 
@@ -141,9 +164,7 @@ fun FunctionalEntriesScreen(
             ) {
                 if (filtered.isEmpty()) {
                     item(span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) {
-                        Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
-                            Text("没有找到记录。可以从右下角写一篇新的。", modifier = Modifier.padding(20.dp))
-                        }
+                        EmptyEntries(hasFilters, clearFilters)
                     }
                 }
                 gridItems(filtered, key = { it.id }) { entry ->
@@ -159,9 +180,7 @@ fun FunctionalEntriesScreen(
             ) {
                 if (filtered.isEmpty()) {
                     item {
-                        Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
-                            Text("没有找到记录。可以从右下角写一篇新的。", modifier = Modifier.padding(20.dp))
-                        }
+                        EmptyEntries(hasFilters, clearFilters)
                     }
                 }
                 items(filtered, key = { it.id }) { entry ->
@@ -188,7 +207,7 @@ private fun CompactEntryCard(entry: Entry, onClick: () -> Unit) {
         EntryKind.WISH -> RoseMist
     }
     Surface(
-        modifier = Modifier.fillMaxWidth().height(122.dp).clickable(onClick = onClick),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 122.dp).clickable(onClick = onClick),
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(16.dp),
     ) {
@@ -218,16 +237,37 @@ private fun CompactEntryCard(entry: Entry, onClick: () -> Unit) {
 
 @Composable
 private fun FilterPill(text: String, selected: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(14.dp)
+    Box(
+        modifier = Modifier.selectable(selected = selected, role = Role.RadioButton, onClick = onClick).sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+            contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+            border = if (selected) BorderStroke(1.dp, MaterialTheme.colorScheme.primary) else null,
+            shape = shape,
+        ) { Text(text, modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp), style = MaterialTheme.typography.labelMedium) }
+    }
+}
+
+@Composable
+private fun EmptyEntries(hasFilters: Boolean, clearFilters: () -> Unit) {
     Surface(
-        modifier = Modifier.clickable(onClick = onClick),
-        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
-        contentColor = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-        shape = RoundedCornerShape(14.dp),
-    ) { Text(text, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp), style = MaterialTheme.typography.labelMedium) }
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(20.dp),
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Text(stringResource(if (hasFilters) R.string.entries_no_matches else R.string.entries_empty))
+            if (hasFilters) TextButton(onClick = clearFilters) { Text(stringResource(R.string.entries_clear_filters)) }
+        }
+    }
 }
 
 @Composable
 private fun EntryCard(entry: Entry, onClick: () -> Unit, onDelete: () -> Unit) {
+    var menuOpen by remember(entry.id) { mutableStateOf(false) }
     val tint = when (entry.kind) {
         EntryKind.JOURNAL -> LavenderMist
         EntryKind.NOTE -> SageMist
@@ -244,7 +284,12 @@ private fun EntryCard(entry: Entry, onClick: () -> Unit, onDelete: () -> Unit) {
                 StatusPill(entry.kind.displayName(), color = tint)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(entry.logicalDate.format(DateTimeFormatter.ofPattern("yyyy.MM.dd")), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    TextButton(onClick = onDelete) { Text("删除", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    Box {
+                        IconButton(onClick = { menuOpen = true }) { Icon(Icons.Filled.MoreVert, "更多记录操作") }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            DropdownMenuItem(text = { Text("删除记录") }, onClick = { menuOpen = false; onDelete() })
+                        }
+                    }
                 }
             }
             Spacer(Modifier.height(10.dp))

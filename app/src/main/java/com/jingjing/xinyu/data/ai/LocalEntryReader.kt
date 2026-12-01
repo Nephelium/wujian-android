@@ -15,6 +15,7 @@ import java.time.LocalDate
 class LocalEntryReader(private val repository: WujianRepository) {
     suspend fun execute(call: ParsedToolCall, callerAgentId: String, maxCharacters: Int = 12_000): String = try {
         require(callerAgentId == PRIMARY_AGENT_ID) { "当前角色没有本地记录读取权限" }
+        call.argumentError?.let { problem -> error(problem) }
         when (call.name) {
             SEARCH -> search(call.arguments, maxCharacters)
             READ -> read(call.arguments, maxCharacters)
@@ -37,16 +38,20 @@ class LocalEntryReader(private val repository: WujianRepository) {
         val offset = args.optInt("offset", 0).coerceAtLeast(0)
         val limit = minOf(args.optInt("limit", 6).coerceIn(1, 12), ((maxCharacters - 500) / 1000).coerceAtLeast(1))
         val terms = query.split(Regex("\\s+")).filter(String::isNotBlank).take(8)
-        val matches = repository.entries.first().filter { entry ->
-            (kind == null || entry.kind == kind) && (from == null || !entry.logicalDate.isBefore(from)) &&
-                (to == null || !entry.logicalDate.isAfter(to)) && (aiDraft == null || entry.isAiDraft == aiDraft) &&
-                terms.all { term -> (entry.title + "\n" + entry.readableBody()).contains(term, ignoreCase = true) }
+        // Metadata filters run first; each remaining rich document is decoded once.
+        var total = 0
+        val page = mutableListOf<Pair<Entry, String>>()
+        repository.entries.first().forEach { entry ->
+            if (kind != null && entry.kind != kind || from != null && entry.logicalDate.isBefore(from) ||
+                to != null && entry.logicalDate.isAfter(to) || aiDraft != null && entry.isAiDraft != aiDraft) return@forEach
+            val body by lazy { entry.readableBody() }
+            if (!terms.all { term -> entry.title.contains(term, true) || body.contains(term, true) }) return@forEach
+            if (total >= offset && page.size < limit) page += entry to body
+            total++
         }
-        val page = matches.drop(offset).take(limit)
-        return JSONObject().put("query", query).put("total_matches", matches.size).put("offset", offset)
-            .put("next_offset", if (offset.toLong() + page.size < matches.size) offset + page.size else JSONObject.NULL)
-            .put("entries", JSONArray(page.map { entry ->
-                val body = entry.readableBody()
+        return JSONObject().put("query", query).put("total_matches", total).put("offset", offset)
+            .put("next_offset", if (offset.toLong() + page.size < total) offset + page.size else JSONObject.NULL)
+            .put("entries", JSONArray(page.map { (entry, body) ->
                 val hit = terms.map { body.indexOf(it, ignoreCase = true) }.filter { it >= 0 }.minOrNull() ?: 0
                 val start = (hit - 80).coerceAtLeast(0)
                 entry.metadata().put("excerpt", body.drop(start).take(400)).put("excerpt_offset", start)
@@ -71,7 +76,7 @@ class LocalEntryReader(private val repository: WujianRepository) {
 
     private fun Entry.metadata() = JSONObject().put("entry_id", id).put("revision", revision)
         .put("date", logicalDate.toString()).put("kind", kind.name).put("title", title.take(300))
-        .put("is_ai_draft", isAiDraft)
+        .put("is_ai_draft", isAiDraft).put("origin", origin)
 
     private suspend fun calendar(args: JSONObject, maxCharacters: Int): JSONObject {
         val query = args.optString("query").trim().take(200)

@@ -51,6 +51,7 @@ data class BackupPreview(
     val agents: Int = 1,
     val conversations: Int = 1,
     val agentMemories: Int = 0,
+    val changedServices: List<String> = emptyList(),
 )
 
 data class BackupCandidate(
@@ -72,18 +73,37 @@ class BackupManager(
     suspend fun exportTo(uri: Uri): BackupResult = withContext(Dispatchers.IO) {
         val output = context.contentResolver.openOutputStream(uri, "w")
             ?: error("无法打开备份目标")
-        output.use { stream -> writeBackup(ZipOutputStream(stream)) }
-        BackupResult("完整备份已导出；API Key 未包含在内")
+        val missing = output.use { stream -> writeBackup(ZipOutputStream(stream)) }
+        val note = if (missing.isEmpty()) "" else
+            "；${missing.size} 个图片文件已不在本机，未能包含：${missing.take(5).joinToString("、")}${if (missing.size > 5) " 等" else ""}"
+        BackupResult("完整备份已导出；API Key 未包含在内$note")
+    }
+
+    /** Deletes the cached copy made by [inspect] when the user cancels a restore. */
+    fun discard(candidate: BackupCandidate) {
+        deleteCachedCandidate(candidate)
+    }
+
+    private fun deleteCachedCandidate(candidate: BackupCandidate) {
+        val file = File(candidate.localPath)
+        if (file.parentFile?.canonicalPath == context.cacheDir.canonicalPath && file.name.startsWith("restore-")) file.delete()
     }
 
     suspend fun inspect(uri: Uri): BackupCandidate = withContext(Dispatchers.IO) {
         val target = File(context.cacheDir, "restore-${UUID.randomUUID()}.wujian-backup")
-        context.contentResolver.openInputStream(uri).use { source ->
-            requireNotNull(source) { "无法读取备份文件" }
-            target.outputStream().use { destination -> source.copyTo(destination) }
+        try {
+            val descriptor = requireNotNull(context.contentResolver.openAssetFileDescriptor(uri, "r")) { "无法读取备份文件" }
+            descriptor.use {
+                require(it.length < 0 || it.length < context.cacheDir.usableSpace) { "本机剩余空间不足以暂存这份备份" }
+                it.createInputStream().use { source ->
+                    target.outputStream().use { destination -> source.copyTo(destination) }
+                }
+            }
+            BackupCandidate(target.absolutePath, validateAndPreview(target))
+        } catch (error: Throwable) {
+            target.delete()
+            throw error
         }
-        val preview = validateAndPreview(target)
-        BackupCandidate(target.absolutePath, preview)
     }
 
     suspend fun restore(candidate: BackupCandidate): BackupResult = withContext(Dispatchers.IO) {
@@ -94,6 +114,7 @@ class BackupManager(
         val preRestoreFolder = File(context.filesDir, "backups").apply { mkdirs() }
         val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS")) + "-${UUID.randomUUID().toString().take(8)}"
         val preRestore = File(preRestoreFolder, "pre-restore-$stamp.wujian-backup")
+        // A missing image must not block the safety snapshot; it is recorded in the snapshot manifest.
         FileOutputStream(preRestore).use { writeBackup(ZipOutputStream(it)) }
 
         ZipFile(file).use { zip ->
@@ -186,6 +207,12 @@ class BackupManager(
                         database.attachmentDao().upsertAll(attachments)
                         database.aiActionLogDao().upsertAll(actions)
                         if (memories.isNotEmpty()) database.agentMemoryDao().upsertAll(memories)
+                        database.entryDao().clearPeriods()
+                        val periods = data.optJSONArray("journalPeriods")
+                        if (periods == null) WujianDatabase.inferLegacyJournalMetadata(database.openHelper.writableDatabase)
+                        else periods.mapObjects {
+                            com.jingjing.xinyu.data.local.JournalPeriodEntity(java.time.LocalDate.parse(it.getString("end")).toString(), it.getBoolean("weekly"))
+                        }.forEach { database.entryDao().markGenerated(it) }
                         settingsAttempted = true
                         settingsWriter(restoredSettings)
                     }
@@ -199,16 +226,30 @@ class BackupManager(
                 throw IllegalStateException("$state；恢复前快照：${preRestore.absolutePath}；${error.message.orEmpty()}", error)
             }
         }
+        deleteCachedCandidate(candidate)
+        pruneSnapshots(preRestoreFolder, keep = KEEP_PRE_RESTORE_SNAPSHOTS)
         BackupResult(
-            message = "已恢复 ${preview.entries} 条记录、${preview.attachments} 个附件；API Key 保持不变",
+            message = "已恢复 ${preview.entries} 条记录、${preview.attachments} 个附件；密钥仅用于原来绑定的服务",
             preRestoreBackupPath = preRestore.absolutePath,
         )
     }
 
-    private suspend fun writeBackup(zip: ZipOutputStream) {
+    private fun pruneSnapshots(folder: File, keep: Int) {
+        folder.listFiles { file -> file.isFile && file.name.startsWith("pre-restore-") }
+            ?.sortedByDescending { it.lastModified() }
+            ?.drop(keep)
+            ?.forEach { it.delete() }
+    }
+
+    /**
+     * Writes a complete archive and returns the display names of files that were referenced but no
+     * longer exist. Those rows stay in data.json; restore drops attachment rows without a file.
+     */
+    private suspend fun writeBackup(zip: ZipOutputStream): List<String> {
         val snapshot = database.withTransaction {
             Snapshot(
                 entries = database.entryDao().getAll(),
+                periods = database.entryDao().periods(),
                 states = database.dailyStateDao().getAll(),
                 calendar = database.calendarItemDao().getAll(),
                 chats = database.chatMessageDao().getAll(),
@@ -222,12 +263,16 @@ class BackupManager(
             )
         }
         val settings = settingsRepository.settings.first()
+        val missingFiles = mutableListOf<String>()
         val attachmentFiles = snapshot.attachments.mapNotNull { entity ->
             val file = File(entity.localPath)
-            require(file.isFile) { "附件缺失，未生成不完整备份：${entity.displayName}" }
+            if (!file.isFile) {
+                missingFiles += entity.displayName
+                return@mapNotNull null
+            }
             val archiveName = "attachments/${entity.id}-${file.name}"
             AttachmentFile(entity.localPath, archiveName, file)
-        }.toMutableList().apply {
+        }.distinctBy { it.originalPath }.toMutableList().apply {
             listOf(
                 "user-avatar" to settings.userAvatarPath,
                 "companion-avatar" to settings.companionAvatarPath,
@@ -240,7 +285,10 @@ class BackupManager(
         }
         WallpaperPreferencesCodec.decode(settings.wallpaperPreferencesJson).library.forEach { wallpaper ->
             val file = File(wallpaper.path)
-            require(file.isFile) { "自定义壁纸缺失，未生成不完整备份" }
+            if (!file.isFile) {
+                missingFiles += "壁纸 ${wallpaper.name}"
+                return@forEach
+            }
             if (attachmentFiles.none { it.originalPath == wallpaper.path }) {
                 attachmentFiles.add(AttachmentFile(wallpaper.path, "attachments/wallpaper-${wallpaper.id}-${file.name}", file))
             }
@@ -271,6 +319,7 @@ class BackupManager(
             .put("createdAt", LocalDateTime.now().toString())
             .put("appVersion", com.jingjing.xinyu.BuildConfig.VERSION_NAME)
             .put("apiKeyIncluded", false)
+            .put("missingFiles", JSONArray(missingFiles))
             .put("files", JSONArray().apply {
                 fileDescriptors.forEach { descriptor ->
                     put(JSONObject().put("name", descriptor.name).put("size", descriptor.size).put("sha256", descriptor.sha256))
@@ -286,9 +335,10 @@ class BackupManager(
                 archive.closeEntry()
             }
         }
+        return missingFiles
     }
 
-    private fun validateAndPreview(file: File): BackupPreview {
+    private suspend fun validateAndPreview(file: File): BackupPreview {
         require(file.isFile) { "备份文件不存在" }
         ZipFile(file).use { zip ->
             val manifestEntry = zip.getEntry(MANIFEST_FILE) ?: error("缺少备份清单")
@@ -320,8 +370,20 @@ class BackupManager(
             for (index in 0 until attachmentFiles.length()) {
                 require(attachmentFiles.getJSONObject(index).getString("archiveName") in names) { "附件未纳入校验清单" }
             }
-            settingsFromJson(JSONObject(zip.getInputStream(requireNotNull(zip.getEntry(SETTINGS_FILE))).bufferedReader().readText()))
+            val incoming = settingsFromJson(JSONObject(zip.getInputStream(requireNotNull(zip.getEntry(SETTINGS_FILE))).bufferedReader().readText()))
+            val existingAgents = database.agentDao().getAll().associateBy { it.id }
+            val changes = mutableListOf<String>()
+            fun compare(name: String, old: String?, new: String) {
+                if (old == null) return
+                val from = com.jingjing.xinyu.data.settings.serviceOrigin(old)
+                val to = com.jingjing.xinyu.data.settings.serviceOrigin(new)
+                if (from != to) changes += "$name：${from ?: "未配置"} → ${to ?: "未配置"}"
+            }
+            compare(incoming.companionName, settingsRepository.settings.first().baseUrl, incoming.baseUrl)
+            (data.optJSONArray("agents") ?: JSONArray()).mapObjects(::agentFromJson).filter { it.id != PRIMARY_AGENT_ID }
+                .forEach { compare(it.name, existingAgents[it.id]?.baseUrl, it.baseUrl) }
             return BackupPreview(
+                changedServices = changes,
                 createdAt = manifest.getString("createdAt"),
                 entries = data.getJSONArray("entries").length(),
                 states = data.getJSONArray("dailyStates").length(),
@@ -337,6 +399,7 @@ class BackupManager(
 
     private data class Snapshot(
         val entries: List<EntryEntity>,
+        val periods: List<com.jingjing.xinyu.data.local.JournalPeriodEntity>,
         val states: List<DailyStateEntity>,
         val calendar: List<CalendarItemEntity>,
         val chats: List<ChatMessageEntity>,
@@ -349,6 +412,9 @@ class BackupManager(
         val memories: List<AgentMemoryEntity>,
     ) {
         fun toJson(files: List<AttachmentFile>): JSONObject = JSONObject()
+            .put("journalPeriods", JSONArray().apply {
+                periods.forEach { put(JSONObject().put("end", it.endDate).put("weekly", it.weekly)) }
+            })
             .put("entries", JSONArray().apply { entries.forEach { put(it.toJson()) } })
             .put("dailyStates", JSONArray().apply { states.forEach { put(it.toJson()) } })
             .put("calendarItems", JSONArray().apply { calendar.forEach { put(it.toJson()) } })
@@ -369,10 +435,11 @@ class BackupManager(
     private data class FileDescriptor(val name: String, val size: Long, val sha256: String)
 
     private companion object {
-        const val FORMAT_VERSION = 3
+        const val FORMAT_VERSION = 4
         const val MANIFEST_FILE = "manifest.json"
         const val DATA_FILE = "data.json"
         const val SETTINGS_FILE = "settings.json"
+        const val KEEP_PRE_RESTORE_SNAPSHOTS = 3
     }
 }
 
@@ -402,8 +469,8 @@ private inline fun <T> JSONArray.mapObjects(transform: (JSONObject) -> T): List<
     for (index in 0 until length()) add(transform(getJSONObject(index)))
 }
 
-private fun EntryEntity.toJson() = JSONObject().put("id", id).put("kind", kind).put("title", title).put("documentJson", documentJson).put("plainText", plainText).put("logicalDate", logicalDate).put("updatedAt", updatedAt).put("tagsJson", tagsJson).put("revision", revision).put("isAiDraft", isAiDraft).put("attachmentPathsJson", attachmentPathsJson)
-private fun entryFromJson(o: JSONObject) = EntryEntity(o.getString("id"), o.getString("kind"), o.getString("title"), o.getString("documentJson"), o.getString("plainText"), o.getString("logicalDate"), o.getString("updatedAt"), o.getString("tagsJson"), o.getInt("revision"), o.getBoolean("isAiDraft"), o.getString("attachmentPathsJson"))
+private fun EntryEntity.toJson() = JSONObject().put("id", id).put("kind", kind).put("title", title).put("documentJson", documentJson).put("plainText", plainText).put("logicalDate", logicalDate).put("updatedAt", updatedAt).put("origin", origin).put("tagsJson", tagsJson).put("revision", revision).put("isAiDraft", isAiDraft).put("attachmentPathsJson", attachmentPathsJson)
+private fun entryFromJson(o: JSONObject) = EntryEntity(o.getString("id"), o.getString("kind"), o.getString("title"), o.getString("documentJson"), o.getString("plainText"), o.getString("logicalDate"), o.getString("updatedAt"), o.getString("tagsJson"), o.getInt("revision"), o.getBoolean("isAiDraft"), o.getString("attachmentPathsJson"), o.optString("origin", "USER"))
 private fun DailyStateEntity.toJson() = JSONObject().put("date", date).put("mood", mood).put("energy", energy).put("stress", stress).put("social", social).put("sleep", sleep).put("source", source).put("confidence", confidence ?: JSONObject.NULL).put("note", note)
 private fun stateFromJson(o: JSONObject) = DailyStateEntity(o.getString("date"), o.getInt("mood"), o.getInt("energy"), o.getInt("stress"), o.getInt("social"), o.getInt("sleep"), o.getString("source"), if (o.isNull("confidence")) null else o.getDouble("confidence").toFloat(), o.optString("note"))
 private fun CalendarItemEntity.toJson() = JSONObject().put("id", id).put("title", title).put("startsAt", startsAt).put("durationMinutes", durationMinutes).put("accent", accent).put("isCompleted", isCompleted)
@@ -500,7 +567,8 @@ private fun settingsToJson(value: AppSettings): JSONObject = JSONObject()
     .put("provider", value.provider.name).put("baseUrl", value.baseUrl).put("model", value.model)
     .put("careFrequency", value.careFrequency).put("quietHoursEnabled", value.quietHoursEnabled)
     .put("quietStart", value.quietStart).put("quietEnd", value.quietEnd)
-    .put("journalGenerationEnabled", value.journalGenerationEnabled)
+    .put("journalFrequency", value.journalFrequency.name)
+    .put("journalGenerationEnabled", value.journalFrequency != com.jingjing.xinyu.data.settings.JournalFrequency.OFF)
     .put("proactiveChatEnabled", value.proactiveChatEnabled)
     .put("adaptiveProactiveEnabled", value.adaptiveProactiveEnabled)
     .put("wallpaperPreferencesJson", value.wallpaperPreferencesJson)
@@ -523,7 +591,10 @@ private fun settingsFromJson(o: JSONObject): AppSettings = AppSettings(
     baseUrl = o.optString("baseUrl", AiProvider.OPENAI.defaultBaseUrl), model = o.optString("model", AiProvider.OPENAI.defaultModel),
     careFrequency = o.optInt("careFrequency", 2), quietHoursEnabled = o.optBoolean("quietHoursEnabled", true),
     quietStart = o.optString("quietStart", "01:00"), quietEnd = o.optString("quietEnd", "11:00"),
-    journalGenerationEnabled = o.optBoolean("journalGenerationEnabled", true),
+    journalFrequency = com.jingjing.xinyu.data.settings.JournalFrequency.fromStored(
+        o.optString("journalFrequency").takeIf(String::isNotBlank),
+        if (o.has("journalGenerationEnabled")) o.optBoolean("journalGenerationEnabled", true) else null,
+    ),
     proactiveChatEnabled = o.optBoolean("proactiveChatEnabled", false),
     adaptiveProactiveEnabled = o.optBoolean("adaptiveProactiveEnabled", true),
     wallpaperPreferencesJson = o.optString("wallpaperPreferencesJson", "{}"),

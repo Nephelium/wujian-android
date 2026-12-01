@@ -16,7 +16,7 @@ import java.security.MessageDigest
 class UpgradeSafetyTest {
     @Test fun nonEmptyUpgrade() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val phase = InstrumentationRegistry.getArguments().getString("upgradePhase") ?: return
+        val phase = InstrumentationRegistry.getArguments().getString("upgradePhase") ?: org.junit.Assume.assumeTrue("需要非空升级测试阶段", false).let { return }
         val db = SQLiteDatabase.openDatabase(context.getDatabasePath("wujian.db").path, null, SQLiteDatabase.OPEN_READWRITE)
         val folder = File(context.filesDir, "qa-upgrade").apply { mkdirs() }
         val picture = File(folder, "kept-picture.png")
@@ -24,7 +24,10 @@ class UpgradeSafetyTest {
         fun fingerprint(): JSONObject {
             val json = JSONObject()
             listOf("entries", "chat_messages", "daily_states", "calendar_items", "attachments").forEach { table ->
-                db.rawQuery("SELECT * FROM $table ORDER BY 1", null).use { rows ->
+                val columns = if (table == "entries") "id,kind,title,documentJson,plainText,logicalDate,updatedAt,tagsJson,revision,isAiDraft,attachmentPathsJson"
+                    else if (table == "daily_states") "date,mood,energy,stress,social,sleep,CASE source WHEN 'DEMO' THEN 'MIXED' ELSE source END,confidence,note"
+                    else "*"
+                db.rawQuery("SELECT $columns FROM $table ORDER BY 1", null).use { rows ->
                     val digest = MessageDigest.getInstance("SHA-256")
                     while (rows.moveToNext()) repeat(rows.columnCount) { column ->
                         digest.update((rows.getString(column).orEmpty() + "\u0000").toByteArray())
